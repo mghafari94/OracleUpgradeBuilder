@@ -387,6 +387,8 @@ class MainWindow(QMainWindow):
         v.addWidget(self.standby_mode)
         self.fo_grp = QCheckBox("Restore point before the failover (uses FRA space)")
         v.addWidget(self.fo_grp)
+        self.fo_broker = QCheckBox("If dgmgrl fails: stop the broker on the primary before the sqlplus change")
+        v.addWidget(self.fo_broker)
         v.addWidget(QLabel("Upgrade tool:"))
         v.addWidget(self.method)
         self.opts = {}
@@ -420,6 +422,7 @@ class MainWindow(QMainWindow):
         au = self.method.currentData() == "autoupgrade"
         failover = self.standby_mode.currentData() == "failover"
         self.fo_grp.setVisible(failover)
+        self.fo_broker.setVisible(failover)
         self.grp_note.setVisible(not failover)
         for x in (self.opts["opt_dict_stats"], self.opts["opt_drop_grp"], self.au_extra_label, self.au_extra):
             x.setVisible(au)
@@ -449,6 +452,7 @@ class MainWindow(QMainWindow):
         self.method.setCurrentIndex(max(self.method.findData(p.method), 0))
         self.standby_mode.setCurrentIndex(max(self.standby_mode.findData(p.standby_mode), 0))
         self.fo_grp.setChecked(p.opt_failover_grp)
+        self.fo_broker.setChecked(p.opt_stop_pri_broker)
         for key, box in self.opts.items():
             box.setChecked(getattr(p, key))
         self.au_extra.setPlainText(p.au_extra)
@@ -465,6 +469,7 @@ class MainWindow(QMainWindow):
         p.method = self.method.currentData()
         p.standby_mode = self.standby_mode.currentData()
         p.opt_failover_grp = self.fo_grp.isChecked()
+        p.opt_stop_pri_broker = self.fo_broker.isChecked()
         for key, box in self.opts.items():
             setattr(p, key, box.isChecked())
         p.au_extra = self.au_extra.toPlainText().strip()

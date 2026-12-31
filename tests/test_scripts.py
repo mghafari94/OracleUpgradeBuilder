@@ -184,7 +184,7 @@ d = state / "fo"; d.mkdir(); d.chmod(0o777)
 def fo_reset(primary_reachable=True):
     for n, v in (("role", "PHYSICAL STANDBY"), ("broker", "TRUE"), ("lac", "DG_CONFIG=(a,b)"), ("dest", "log_archive_dest_2"),
                  ("member", "1"), ("sql", ""), ("dg", ""), ("srv", ""), ("reach", "1" if primary_reachable else "0"), ("pri", ""), ("sqlreach", "1" if primary_reachable else "0"),
-                 ("pdest", 'log_archive_dest_2|service="x" db_unique_name="%s" valid_for=(all_roles)' % proj.db_unique_name), ("back", "0"), ("who", "prim|PRIMARY")):
+                 ("pdest", 'log_archive_dest_2|service="x" db_unique_name="%s" valid_for=(all_roles)' % proj.db_unique_name), ("back", "0"), ("who", "prim|PRIMARY"), ("fsfo", "DISABLED")):
         (d / n).write_text(v); (d / n).chmod(0o666)
 
 
@@ -194,6 +194,7 @@ case "$in" in *"as sysdba"*)
   [ "$(cat $d/sqlreach)" = 1 ] || { echo "ORA-12541: TNS:no listener"; exit 1; }
   case "$in" in
    *database_role*) cat $d/who ;;
+   *fs_failover_status*) cat $d/fsfo ;;
    *"set log_archive_dest_2="*) [ "$(cat $d/back)" = 1 ] || : > $d/pdest ;;
    *regexp_like*) cat $d/pdest ;;
   esac
@@ -226,11 +227,11 @@ stub(old / "bin/srvctl", 'echo "$*" >> %s/srv\n' % d)
 fo_reset(False)
 err = run(fo, "s10_failover")
 check("fail over stops when the primary cannot be reached at all", "cannot connect to the primary either" in "\n".join(log) and (d / "role").read_text().strip() == "PHYSICAL STANDBY" and "alter" not in (d / "sql").read_text(), "\n".join(log[-10:]))
-def by_sql(**files):
+def by_sql(project=None, **files):
     fo_reset(False); (d / "sqlreach").write_text("1")
     for n, v in files.items():
         (d / n).write_text(v)
-    err = run(fo, "s10_failover")
+    err = run(project or fo, "s10_failover")
     return "\n".join(log), (d / "role").read_text().strip(), (d / "pri").read_text()
 
 
@@ -245,6 +246,12 @@ out, role, pri = by_sql(pdest='log_archive_dest_2|service="x" async')
 check("destination without DB_UNIQUE_NAME is left for the user", role == "PHYSICAL STANDBY" and "alter" not in pri, out[-900:])
 out, role, pri = by_sql(pdest='log_archive_dest_3|service="y" db_unique_name="%sx"' % proj.db_unique_name)
 check("a similar database name is not touched", "alter" not in pri, pri)
+check("primary broker is left running unless chosen", "dg_broker_start" not in by_sql()[2])
+stopper = replace(fo, opt_stop_pri_broker=True)
+out, role, pri = by_sql(stopper)
+check("chosen: primary broker stopped before the destination change", role == "PRIMARY" and 0 < pri.find("dg_broker_start=false") < pri.find("set log_archive_dest_2=''"), out[-900:])
+out, role, pri = by_sql(stopper, fsfo="SYNCHRONIZED")
+check("fast-start failover blocks stopping the primary broker", role == "PHYSICAL STANDBY" and "alter" not in pri, out[-900:])
 fo_reset()
 err = run(fo, "s10_failover")
 sql, dg = (d / "sql").read_text(), (d / "dg").read_text()

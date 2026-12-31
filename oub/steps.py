@@ -42,6 +42,7 @@ class Project:
     stop_shipping: bool = True                # snapshot mode only
     standby_mode: str = "snapshot"            # snapshot (test, can return) | failover (independent copy, no return)
     opt_failover_grp: bool = False            # restore point before the failover
+    opt_stop_pri_broker: bool = False         # sqlplus path only: dg_broker_start=false on the primary
     method: str = "autoupgrade"               # autoupgrade | dbua
     opt_grp: bool = False                     # the upgrade tool's own restore point (not the snapshot standby one)
     opt_timezone: bool = True
@@ -221,7 +222,7 @@ SQL
     say "no destination on the primary names $DBU"
     return 0
   fi
-  for d in $mine; do
+@@STOP@@  for d in $mine; do
     n=${d##*_}
     say "on the primary: deferring and clearing $d"
     psq <<SQL || die "cannot change $d on the primary; check it by hand"
@@ -238,6 +239,19 @@ SQL
 """
 
 
+_STOP_PRI_BROKER = r"""  fsfo=$(psq <<'SQL'
+select fs_failover_status from v$database;
+SQL
+) || die "cannot read the fast-start failover state; nothing was changed"
+  printf '%s\n' "$fsfo" | grep -qE '^DISABLED[[:space:]]*$' || die "fast-start failover is not disabled ($fsfo): the broker on the primary is not stopped; nothing was changed"
+  say "stopping the broker on the primary"
+  psq <<'SQL' || die "cannot stop the broker on the primary"
+alter system set dg_broker_start=false scope=both sid='*';
+SQL
+  say "WARN  THE BROKER ON THE PRIMARY $pdb IS NOW OFF. To turn it on: alter system set dg_broker_start=true scope=both sid='*'; then at once in dgmgrl: remove database '$DBU'; (the broker can restore the destination until you remove it)"
+"""
+
+
 def _failover_step(p: Project, add) -> None:
     grp = r"""
   sq <<'SQL' || die "cannot create the restore point"
@@ -249,7 +263,7 @@ SQL
         "redo destination by sqlplus on the primary), clears every redo destination of this server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
         "before. There is no way back without a restore point: the standby has to be built again. The broker FAILOVER "
         "command is not used, because it would change the roles of the production configuration.",
-        _ora(_dgmgrl(_PRIMARY_SQL.replace("@@WAIT@@", str(BROKER_WAIT)) + r"""
+        _ora(_dgmgrl(_PRIMARY_SQL.replace("@@STOP@@", _STOP_PRI_BROKER if p.opt_stop_pri_broker else "").replace("@@WAIT@@", str(BROKER_WAIT)) + r"""
 r=$(role)
 if [ "$r" = PRIMARY ]; then
   detached || die "this database is PRIMARY but was not detached by this program: check it yourself"

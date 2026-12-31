@@ -49,7 +49,7 @@ Software unzipped in the 19c home but not installed is used as it is.
 ## Standby mode (Method page)
 
 - **Snapshot standby**: test the upgrade, then return the server to a 12.2 physical standby.
-- **Fail over**: the standby is removed from the broker configuration and activated as an independent database (if `dgmgrl` cannot be used, redo shipping is stopped with `sqlplus` on the primary), then
+- **Fail over**: the standby is removed from the broker configuration and activated as an independent database (if `dgmgrl` cannot be used, redo shipping is stopped with `sqlplus` on the primary; an option stops the broker on the primary first), then
   upgraded. The primary stays in production. There is no return: the standby has to be built again. A restore point
   before the failover is optional. This path has only been run against stub Oracle programs.
 
