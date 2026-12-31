@@ -46,7 +46,14 @@ Run step 00 first. It is read only: it lists the Data Guard members and marks th
 they are not repeated. Files already on the server can be given on the Files page as server:/full/path.zip.
 Software unzipped in the 19c home but not installed is used as it is.
 
-This version upgrades only a snapshot standby. It does not upgrade a primary.
+## Standby mode (Method page)
+
+- **Snapshot standby**: test the upgrade, then return the server to a 12.2 physical standby.
+- **Fail over**: the standby is removed from the broker configuration and activated as an independent database, then
+  upgraded. The primary stays in production. There is no return: the standby has to be built again. A restore point
+  before the failover is optional. This path has only been run against stub Oracle programs.
+
+The program does not upgrade the production primary.
 
 ## Restore points
 

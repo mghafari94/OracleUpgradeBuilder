@@ -39,7 +39,9 @@ class Project:
     stage_dir: str = "/u02/stage"
     au_dir: str = "/u02/autoupgrade"
     ntp_server: str = ""
-    stop_shipping: bool = True
+    stop_shipping: bool = True                # snapshot mode only
+    standby_mode: str = "snapshot"            # snapshot (test, can return) | failover (independent copy, no return)
+    opt_failover_grp: bool = False            # restore point before the failover
     method: str = "autoupgrade"               # autoupgrade | dbua
     opt_grp: bool = False                     # the upgrade tool's own restore point (not the snapshot standby one)
     opt_timezone: bool = True
@@ -73,6 +75,8 @@ class Project:
                              ("Stage folder", self.stage_dir), ("AutoUpgrade folder", self.au_dir)):
             if not re.fullmatch(r"/[A-Za-z0-9_\-./]+", value) or value.count("/") < 2:
                 out.append("%s must be a full path." % label)
+        if self.standby_mode not in ("snapshot", "failover"):
+            out.append("Unknown standby mode.")
         if self.method not in ("autoupgrade", "dbua"):
             out.append("Unknown upgrade method.")
         if self.method == "autoupgrade":
@@ -159,6 +163,8 @@ sqv() {  # one value
   printf 'set pages 0 feedback off heading off\n%s\nexit\n' "$1" | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | tail -1
 }
 role() { sqv 'select database_role from v$database;'; }
+detached() { [ "$(sqv "select upper(value) from v\$parameter where name='log_archive_config';")" = NODG_CONFIG ]; }
+remote_dests() { printf "set pages 0 feedback off\nselect name from v\$parameter where regexp_like(name,'^log_archive_dest_[0-9]+\$') and upper(value) like '%%SERVICE=%%';\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | grep -oE '^log_archive_dest_[0-9]+'; }
 """
 
 _ENV = ('CUR_HOME="$CUR_HOME" SID="$SID" OLD_HOME="$OLD_HOME" NEW_HOME="$NEW_HOME" GRID_HOME="$GRID_HOME" '
@@ -177,26 +183,109 @@ dg() { { printf 'connect sys/"%s"@%s\n' "$OUB_SYS_PW" "$CONNECT_ID"; printf '%s\
 """ + commands
 
 
+def _ready(p: Project) -> str:
+    """Shell lines that stop unless this database is the one that may be upgraded."""
+    if p.standby_mode == "failover":
+        return '[ "$(role)" = PRIMARY ] && detached || die "run the failover step first: only the detached copy is upgraded"'
+    return 'r=$(role); [ "$r" = "SNAPSHOT STANDBY" ] || die "role is \'$r\', expected SNAPSHOT STANDBY"'
+
+
+def _need_grp(p: Project) -> str:
+    if p.standby_mode == "failover":
+        return ""
+    return ('[ "$(sqv "select count(*) from v\\$restore_point where guarantee_flashback_database=\'YES\';")" -ge 1 ] '
+            '|| die "no guaranteed restore point: refusing to upgrade"')
+
+
+def _failover_step(p: Project, add) -> None:
+    grp = r"""
+  sq <<'SQL' || die "cannot create the restore point"
+create restore point BEFORE_FAILOVER_OUB guarantee flashback database;
+SQL
+""" if p.opt_failover_grp else ""
+    add("s10_failover", "Fail over: make this standby an independent database", "Upgrade",
+        "Removes this standby from the broker configuration on the primary, clears every redo destination that points "
+        "to another server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
+        "before. There is no way back without a restore point: the standby has to be built again. The broker FAILOVER "
+        "command is not used, because it would change the roles of the production configuration.",
+        _ora(_dgmgrl(r"""
+r=$(role)
+if [ "$r" = PRIMARY ]; then
+  detached || die "this database is PRIMARY but was not detached by this program: check it yourself"
+  say "already failed over"
+else
+  [ "$r" = "PHYSICAL STANDBY" ] || die "role is '$r'"
+  [ "$(sqv "select value from v\$parameter where name='open_links';")" = 0 ] || die "run the database link step first"
+  if [ "$(sqv "select value from v\$parameter where name='dg_broker_start';")" = TRUE ]; then
+    pdb=$(sqv "select db_unique_name from v\$dataguard_config where dest_role='PRIMARY DATABASE';")
+    [ -n "$pdb" ] || die "cannot find the primary in v\$dataguard_config"
+    pci=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$pdb' 'DGConnectIdentifier'" 2>&1 | sed -n "s/.*DGConnectIdentifier = '\(.*\)'.*/\1/p")
+    [ -n "$pci" ] || die "cannot read the connect identifier of the primary $pdb"
+    CONNECT_ID=$pci
+    out=$(dg "show configuration;"); printf '%s\n' "$out"
+    printf '%s' "$out" | grep -q "Configuration - " || die "cannot reach the broker on the primary; nothing was changed"
+    if printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]"; then
+      dg "remove database '$DBU';"
+      out=$(dg "show configuration;"); printf '%s\n' "$out"
+      printf '%s' "$out" | grep -q "Configuration - " || die "cannot confirm the removal"
+      printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]" && die "the primary still lists $DBU"
+    fi
+  fi
+  sq <<'SQL' || die "cannot switch the broker off"
+alter system set dg_broker_start=false scope=both;
+SQL
+  for d in $(remote_dests); do
+    printf "alter system set %s='' scope=both;\n" "$d" | sq || die "cannot clear $d"
+  done
+  [ -z "$(remote_dests)" ] || die "a redo destination still points to another server: not activating"
+  sq <<'SQL' || die "cannot clear the Data Guard parameters"
+alter system set log_archive_config='NODG_CONFIG' scope=both;
+alter system set fal_server='' scope=both;
+SQL
+  detached || die "log_archive_config was not changed: not activating"
+  "$ORACLE_HOME/bin/srvctl" stop database -db "$DBU" || die "cannot stop the database"
+  "$ORACLE_HOME/bin/srvctl" start database -db "$DBU" -startoption mount || die "cannot mount the database"
+  sq <<'SQL' || say "redo apply was not running"
+alter database recover managed standby database cancel;
+SQL
+""" + grp + r"""
+  sq <<'SQL' || die "activate failed: read the alert log"
+alter database activate physical standby database;
+alter database open;
+SQL
+fi
+[ "$(role)" = PRIMARY ] || die "the database is not primary; read the output above"
+"$ORACLE_HOME/bin/srvctl" modify database -db "$DBU" -role PRIMARY -startoption OPEN || die "cannot change the role in Oracle Restart"
+sq <<'SQL'
+alter pluggable database all open;
+select database_role, open_mode from v$database;
+select name, open_mode from v$pdbs;
+select name, guarantee_flashback_database from v$restore_point;
+SQL
+""")), needs_password=True,
+        confirm="This standby leaves Data Guard for good and becomes a separate read write database.")
+
+
 def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
     add("s11_au_analyze", "AutoUpgrade: analyze", "Upgrade",
         "Checks the database and writes a report. Fix every ERROR before deploy. If it reports JOB_QUEUE_PROCESSES, "
         "decide whether to raise it for the upgrade; jobs will then be able to run.",
         au_pre + _ora(cfg + r"""
-[ "$(role)" = "SNAPSHOT STANDBY" ] || die "convert to snapshot standby first"
+@@R@@
 rc=0; "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode analyze -noconsole || rc=$?
 log=$(ls -t "$AU_DIR"/logs/cfgtoollogs/upgrade/auto/status/status.log 2>/dev/null | head -1); [ -n "$log" ] && cat "$log"
 rep=$(find "$AU_DIR/logs/$SID" -name '*preupgrade*.log' 2>/dev/null | sort | tail -1); [ -n "$rep" ] && { say "----- $rep -----"; cat "$rep"; }
 [ "$rc" = 0 ] || die "analyze ended with code $rc"
-"""), repeatable=True)
+""").replace("@@R@@", _ready(p)), repeatable=True)
 
     add("s12_au_deploy", "AutoUpgrade: upgrade to 19c", "Upgrade",
-        "Upgrades CDB$ROOT, PDB$SEED and the PDB. Refuses to start without a guaranteed restore point. This takes "
-        "long; closing the application does not stop it. On failure read the AutoUpgrade logs on the Logs page, fix "
+        "Upgrades CDB$ROOT, PDB$SEED and the PDB. In snapshot mode it refuses to start without a "
+        "guaranteed restore point. This takes long; closing the application does not stop it. On failure read the AutoUpgrade logs on the Logs page, fix "
         "the cause and run the step again: AutoUpgrade resumes.",
         au_pre + _ora(r"""
-r=$(role); [ "$r" = "SNAPSHOT STANDBY" ] || die "role is '$r', expected SNAPSHOT STANDBY"
-[ "$(sqv "select count(*) from v\$restore_point where guarantee_flashback_database='YES';")" -ge 1 ] || die "no guaranteed restore point: refusing to upgrade"
-""" + cfg + r"""
+@@R@@
+@@G@@
+""".replace("@@R@@", _ready(p)).replace("@@G@@", _need_grp(p)) + cfg + r"""
 "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode deploy -noconsole > "$AU_DIR/deploy_console.log" 2>&1 &
 pid=$!; seen=0
 show() { n=$(wc -l < "$AU_DIR/deploy_console.log"); [ "$n" -gt "$seen" ] && sed -n "$((seen+1)),${n}p" "$AU_DIR/deploy_console.log"; seen=$n; }
@@ -209,7 +298,7 @@ rc=0; wait "$pid" || rc=$?; show
 [ "$rc" = 0 ] || die "AutoUpgrade ended with code $rc"
 grep -qiE 'Jobs failed[[:space:]]*\[[1-9]' "$AU_DIR/deploy_console.log" && die "AutoUpgrade reports a failed job"
 grep -qiE 'Jobs finished[[:space:]]*\[1\]' "$AU_DIR/deploy_console.log" || die "AutoUpgrade did not report one finished job; check its logs"
-"""), confirm="The snapshot standby will be upgraded to 19c.")
+"""), confirm="This database will be upgraded to 19c.")
 
 
 def _dbua_steps(p: Project, add) -> None:
@@ -217,26 +306,26 @@ def _dbua_steps(p: Project, add) -> None:
         "dbua -silent -executePreReqs. Fix every error it reports before the upgrade. Logs: cfgtoollogs/dbua on the "
         "Server logs page.",
         _ora(r"""
-[ "$(role)" = "SNAPSHOT STANDBY" ] || die "convert to snapshot standby first"
+@@R@@
 "$NEW_HOME/bin/dbua" -silent -executePreReqs -sid "$SID" -oracleHome "$OLD_HOME" || die "DBUA prerequisite checks failed"
-"""), repeatable=True)
+""").replace("@@R@@", _ready(p)), repeatable=True)
 
     def flag(v):
         return "true" if v else "false"
     options = "-createGRP %s -upgradeTimezone %s -recompile_invalid_objects %s" % (
         flag(p.opt_grp), flag(p.opt_timezone), flag(p.opt_recompile))
     add("s12_dbua_upgrade", "DBUA: upgrade to 19c", "Upgrade",
-        "Runs DBUA in silent mode. Refuses to start without the snapshot standby restore point. This takes long; "
+        "Runs DBUA in silent mode. In snapshot mode it refuses to start without the restore point. This takes long; "
         "closing the application does not stop it. On failure read the DBUA logs before doing anything else.",
         _ora(r"""
-r=$(role); [ "$r" = "SNAPSHOT STANDBY" ] || die "role is '$r', expected SNAPSHOT STANDBY"
-[ "$(sqv "select count(*) from v\$restore_point where guarantee_flashback_database='YES';")" -ge 1 ] || die "no guaranteed restore point: refusing to upgrade"
+@@R@@
+@@G@@
 grep -q "^$SID:$OLD_HOME:" /etc/oratab || [ "$CUR_HOME" = "$NEW_HOME" ] || die "/etc/oratab needs the line $SID:$OLD_HOME:N"
 "$NEW_HOME/bin/dbua" -silent -sid "$SID" -oracleHome "$OLD_HOME" @@OPTIONS@@ || die "DBUA ended with an error"
 export ORACLE_HOME="$NEW_HOME" LD_LIBRARY_PATH="$NEW_HOME/lib"
 v=$(sqv 'select version from v$instance;'); case "$v" in 19.*) say "instance version $v" ;; *) die "instance version is '$v', the upgrade did not finish" ;; esac
 [ "$(sqv "select status from dba_registry where comp_id='CATPROC';")" = VALID ] || die "CATPROC is not VALID"
-""".replace("@@OPTIONS@@", options)), confirm="The snapshot standby will be upgraded to 19c.")
+""".replace("@@OPTIONS@@", options).replace("@@R@@", _ready(p)).replace("@@G@@", _need_grp(p))), confirm="This database will be upgraded to 19c.")
 
 
 def _detect_step(p: Project, add) -> None:
@@ -276,7 +365,7 @@ if [ "$ol" = 0 ] && [ "$jq" = 0 ]; then
 fi
 [ "$r" = "SNAPSHOT STANDBY" ] && [ "$grp" -ge 1 ] 2>/dev/null && echo "OUB-DONE s10_snapshot snapshot standby with a restore point"
 case "$v" in 19.*) [ "$cp_" = VALID ] && { @@UPDONE@@ } ;; esac
-[ "$r" = "PRIMARY" ] && say "THIS IS A PRIMARY DATABASE: this version does not upgrade a primary."
+@@PRIM@@
 true
 """, _ENV + ' ORIG_OK="$ORIG_OK"') + r"""
 say "===== what is already done on the server ====="
@@ -303,6 +392,12 @@ JAR_OK=""; ls "$STAGE_DIR"/autoupgrade_jar/*.jar >/dev/null 2>&1 && { JAR_OK=1; 
 [ -n "$GI_OK" ] && [ -n "$DB_OK" ] && { @@JARTEST@@; } && echo "OUB-DONE s04_upload nothing left to copy"
 true
 """
+    if p.standby_mode == "failover":
+        prim = ('[ "$r" = PRIMARY ] && { if detached; then echo "OUB-DONE s10_failover already an independent database"; '
+                'else say "THIS IS A PRIMARY DATABASE that this program did not detach: it will not be upgraded."; fi; }')
+    else:
+        prim = '[ "$r" = "PRIMARY" ] && say "THIS IS A PRIMARY DATABASE: this program does not upgrade a primary."'
+    body = body.replace("@@PRIM@@", prim)
     body = body.replace("@@UPDONE@@", " ".join('echo "OUB-DONE %s the database is already 19c";' % i for i in up))
     body = body.replace("@@JARTEST@@", '[ -n "$JAR_OK" ]' if p.method == "autoupgrade" else "true")
     add("s00_detect", "Detect roles, standbys and what is already done", "Prepare",
@@ -358,6 +453,14 @@ say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev
         "4. Oracle Support (SR) confirmed the way back: flashback of an upgraded snapshot standby to 12.2.\n"
         "5. The primary keeps its archived logs long enough to resynchronise this standby after the test.",
         kind="manual")
+    if p.standby_mode == "failover":
+        steps[-1].help = (
+            "Confirm all of these yourself:\n"
+            "1. The primary and the other standbys are healthy: after the failover this server protects nothing.\n"
+            "2. No production connect string or service lists this server.\n"
+            "3. No RMAN backup job (cron) on this server uses a shared catalog or backup media: the copy keeps the same DBID.\n"
+            "4. A recent, validated RMAN backup of the database exists.\n"
+            "5. You accept that this standby has to be built again afterwards.")
 
     add("s04_upload", "Copy installer files to the server", "Prepare",
         "Uploads the files chosen on the Files page. A broken upload resumes; every file is verified with SHA-256.",
@@ -499,10 +602,13 @@ select name, value from v$parameter where name in ('open_links','open_links_per_
 SQL
 """), confirm="The standby will be restarted with database links and jobs switched off.")
 
-    add("s10_snapshot", "Convert to snapshot standby", "Upgrade",
-        "DGMGRL CONVERT DATABASE TO SNAPSHOT STANDBY creates a guaranteed restore point and opens the database read "
-        "write. Then redo shipping to this standby is stopped (if chosen) and all PDBs are opened. On failure read the "
-        "broker log drc*.log and the alert log on the Logs page.",
+    if p.standby_mode == "failover":
+        _failover_step(p, add)
+    else:
+        add("s10_snapshot", "Convert to snapshot standby", "Upgrade",
+            "DGMGRL CONVERT DATABASE TO SNAPSHOT STANDBY creates a guaranteed restore point and opens the database read "
+            "write. Then redo shipping to this standby is stopped (if chosen) and all PDBs are opened. On failure read the "
+            "broker log drc*.log and the alert log on the Logs page.",
         _ora(_dgmgrl(r"""
 r=$(role)
 if [ "$r" != "SNAPSHOT STANDBY" ]; then
@@ -573,6 +679,14 @@ SQL
     add("s15_app_test", "Application test", "Test",
         "Point the test application to this server and the PDB, and test. Mark as done when the test is finished.\n"
         "Everything written during the test is discarded by the next steps.", kind="manual")
+
+    if p.standby_mode == "failover":
+        for st in steps:
+            if st.id == "s14_fra":
+                st.help = "Archived logs fill the FRA while the application is tested. If it fills up, the database stops."
+            if st.id == "s15_app_test":
+                st.help = "Point the test application to this server and the PDB, and test. Mark as done when finished."
+        return steps
 
     # ---- return
     add("s16_downgrade_crs", "Return: move the database back to the 12.2 home", "Return",

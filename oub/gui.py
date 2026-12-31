@@ -241,8 +241,8 @@ class MainWindow(QMainWindow):
         for n, (page, title, icon, text, colour) in enumerate((
                 (1, "Server", "server", "Standby address, homes and names", "t1"),
                 (2, "Files", "files", "19c home, OPatch, RUs, autoupgrade.jar", "t2"),
-                (3, "Method", "database", "AutoUpgrade or DBUA, and their options", "t4"),
-                (4, "Upgrade", "build", "Run the 19 steps and follow their logs", "t3"),
+                (3, "Method", "database", "Snapshot or fail over, AutoUpgrade or DBUA", "t4"),
+                (4, "Upgrade", "build", "Run the steps and follow their logs", "t3"),
                 (5, "Server logs", "monitor", "Alert, broker, AutoUpgrade, DBUA, opatch", "t6"))):
             tile = Tile(title, text, icon, colour)
             tile.clicked.connect(lambda _=False, p=page: self.go(p))
@@ -381,6 +381,13 @@ class MainWindow(QMainWindow):
         w, v = self._page("Upgrade method and options")
         self.method = TileGroup("t1", "database", (("autoupgrade", "AutoUpgrade", "Oracle's preferred tool"),
                                                    ("dbua", "DBUA (silent)", "Upgrade Assistant without a screen")))
+        v.addWidget(QLabel("How the standby is used:"))
+        self.standby_mode = TileGroup("t2", "database", (("snapshot", "Snapshot standby", "Test, then return to 12.2"),
+                                                         ("failover", "Fail over", "Independent database, no return")))
+        v.addWidget(self.standby_mode)
+        self.fo_grp = QCheckBox("Restore point before the failover (uses FRA space)")
+        v.addWidget(self.fo_grp)
+        v.addWidget(QLabel("Upgrade tool:"))
         v.addWidget(self.method)
         self.opts = {}
         for key, text in (("opt_grp", "Restore point made by the upgrade tool (GRP)"),
@@ -390,7 +397,7 @@ class MainWindow(QMainWindow):
                           ("opt_drop_grp", "Drop the tool's restore point after success (AutoUpgrade)")):
             self.opts[key] = QCheckBox(text)
             v.addWidget(self.opts[key])
-        note = QLabel("The snapshot standby keeps its own guaranteed restore point whatever you choose here. It is the "
+        self.grp_note = note = QLabel("The snapshot standby keeps its own guaranteed restore point whatever you choose here. It is the "
                       "way back, so the upgrade step refuses to run without it.")
         note.setObjectName("warn_box")
         note.setWordWrap(True)
@@ -401,6 +408,7 @@ class MainWindow(QMainWindow):
         self.au_extra.setMaximumHeight(70)
         v.addWidget(self.au_extra)
         self.method.currentIndexChanged.connect(lambda _i: self._method_changed())
+        self.standby_mode.currentIndexChanged.connect(lambda _i: self._method_changed())
         v.addWidget(button("Save and apply", self.apply, True))
         v.addStretch()
         area = QScrollArea()
@@ -410,6 +418,9 @@ class MainWindow(QMainWindow):
 
     def _method_changed(self):
         au = self.method.currentData() == "autoupgrade"
+        failover = self.standby_mode.currentData() == "failover"
+        self.fo_grp.setVisible(failover)
+        self.grp_note.setVisible(not failover)
         for x in (self.opts["opt_dict_stats"], self.opts["opt_drop_grp"], self.au_extra_label, self.au_extra):
             x.setVisible(au)
 
@@ -436,6 +447,8 @@ class MainWindow(QMainWindow):
         self.key_file.setText(p.key_file)
         self.stop_ship.setChecked(p.stop_shipping)
         self.method.setCurrentIndex(max(self.method.findData(p.method), 0))
+        self.standby_mode.setCurrentIndex(max(self.standby_mode.findData(p.standby_mode), 0))
+        self.fo_grp.setChecked(p.opt_failover_grp)
         for key, box in self.opts.items():
             box.setChecked(getattr(p, key))
         self.au_extra.setPlainText(p.au_extra)
@@ -450,6 +463,8 @@ class MainWindow(QMainWindow):
         p.ssh_port, p.auth, p.key_file = self.port.value(), self.auth.currentText(), self.key_file.text().strip()
         p.stop_shipping = self.stop_ship.isChecked()
         p.method = self.method.currentData()
+        p.standby_mode = self.standby_mode.currentData()
+        p.opt_failover_grp = self.fo_grp.isChecked()
         for key, box in self.opts.items():
             setattr(p, key, box.isChecked())
         p.au_extra = self.au_extra.toPlainText().strip()

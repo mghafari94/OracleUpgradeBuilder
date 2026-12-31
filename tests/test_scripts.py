@@ -17,8 +17,10 @@ def check(name, ok, detail=""):
 
 
 # 1. every script, with every heredoc body, parses
-for stop, method in ((True, "autoupgrade"), (False, "autoupgrade"), (True, "dbua")):
-    for s in steps.plan(steps.Project(address="x", ntp_server="ntp", stop_shipping=stop, method=method)):
+for stop, method, mode in ((True, "autoupgrade", "snapshot"), (False, "autoupgrade", "snapshot"), (True, "dbua", "snapshot"),
+                           (True, "autoupgrade", "failover"), (True, "dbua", "failover")):
+    for s in steps.plan(steps.Project(address="x", ntp_server="ntp", stop_shipping=stop, method=method, standby_mode=mode,
+                                      opt_failover_grp=mode == "failover")):
         if not s.script:
             continue
         r = subprocess.run(["bash", "-n"], input=s.script, text=True, capture_output=True)
@@ -170,6 +172,74 @@ check("other standby warnings are only a warning", "FAIL  this standby" not in o
 own.write_text("ERROR")
 run(proj, "s02_gate"); out = "\n".join(log)
 check("an error on this standby fails", "FAIL  this standby is ERROR" in out, out[-900:])
+
+# fail over: detach, then activate
+fo = replace(proj, standby_mode="failover")
+ids = [s.id for s in steps.plan(fo)]
+check("fail over plan", "s10_failover" in ids and "s10_snapshot" not in ids and not [i for i in ids if i.startswith(("s16", "s17", "s18"))], ids)
+d = state / "fo"; d.mkdir(); d.chmod(0o777)
+
+
+def fo_reset(primary_reachable=True):
+    for n, v in (("role", "PHYSICAL STANDBY"), ("broker", "TRUE"), ("lac", "DG_CONFIG=(a,b)"), ("dest", "log_archive_dest_2"),
+                 ("member", "1"), ("sql", ""), ("dg", ""), ("srv", ""), ("reach", "1" if primary_reachable else "0")):
+        (d / n).write_text(v); (d / n).chmod(0o666)
+
+
+stub(old / "bin/sqlplus", r"""in=$(cat); d=%s; printf '%%s\n' "$in" >> $d/sql
+case "$in" in
+ *"activate physical standby"*) echo PRIMARY > $d/role ;;
+ *"dg_broker_start=false"*) echo FALSE > $d/broker ;;
+ *"set log_archive_dest_2="*) : > $d/dest ;;
+ *"set log_archive_config="*) echo NODG_CONFIG > $d/lac ;;
+ *regexp_like*) cat $d/dest ;;
+ *"select database_role from"*) cat $d/role ;;
+ *"name='dg_broker_start'"*) cat $d/broker ;;
+ *"name='log_archive_config'"*) cat $d/lac ;;
+ *"name='open_links'"*) echo 0 ;;
+ *dest_role*) echo prim ;;
+esac
+""" % d)
+stub(old / "bin/dgmgrl", r"""d=%s
+if [ $# -ge 3 ]; then echo "  DGConnectIdentifier = 'primtns'"; exit 0; fi
+in=$(cat); echo "$in" | sed 's/^connect sys\/.*@/connect @/' >> $d/dg
+[ "$(cat $d/reach)" = 1 ] || { echo "ORA-12541: no listener"; exit 1; }
+case "$in" in *"remove database"*) echo 0 > $d/member; echo Removed; exit 0 ;; esac
+echo "Configuration - cfg"; echo "  prim - Primary database"
+[ "$(cat $d/member)" = 1 ] && echo "    %s - Physical standby database"
+true
+""" % (d, proj.db_unique_name))
+stub(old / "bin/srvctl", 'echo "$*" >> %s/srv\n' % d)
+fo_reset(False)
+err = run(fo, "s10_failover")
+check("fail over stops when the primary broker cannot be reached", "cannot reach the broker" in "\n".join(log) and (d / "role").read_text().strip() == "PHYSICAL STANDBY" and "alter" not in (d / "sql").read_text(), "\n".join(log[-10:]))
+fo_reset()
+err = run(fo, "s10_failover")
+sql, dg = (d / "sql").read_text(), (d / "dg").read_text()
+check("fail over runs", err == "" and (d / "role").read_text().strip() == "PRIMARY", err + "\n".join(log[-15:]))
+check("removed through the primary", "connect @primtns" in dg and "remove database '%s';" % proj.db_unique_name in dg, dg)
+check("destinations cleared before activation", 0 < sql.find("set log_archive_dest_2=''") < sql.find("activate physical standby"), sql[-900:])
+check("no restore point unless chosen", "create restore point" not in sql)
+check("Oracle Restart role changed", "-role PRIMARY" in (d / "srv").read_text())
+err = run(fo, "s12_au_deploy")
+check("upgrade allowed on the detached copy without restore point", "run the failover step first" not in "\n".join(log) and "restore point" not in err, "\n".join(log[-10:]))
+(d / "lac").write_text("DG_CONFIG=(a,b)")
+err = run(fo, "s12_au_deploy")
+check("upgrade refused on a primary that was not detached", "run the failover step first" in "\n".join(log), "\n".join(log[-8:]))
+err = run(fo, "s10_failover")
+check("a primary that was not detached is refused", "was not detached" in "\n".join(log))
+fo_reset()
+run(replace(fo, opt_failover_grp=True), "s10_failover")
+sql = (d / "sql").read_text()
+check("restore point before activation when chosen", 0 < sql.find("create restore point") < sql.find("activate physical standby"), sql[-600:])
+
+fo_reset()
+(d / "role").write_text("PRIMARY"); (d / "broker").write_text("FALSE"); (d / "lac").write_text("NODG_CONFIG")
+err = run(fo, "s00_detect")
+check("detect marks a finished fail over", "OUB-DONE s10_failover" in "\n".join(log), err + "\n".join(log[-12:]))
+(d / "lac").write_text("DG_CONFIG=(a,b)")
+run(fo, "s00_detect")
+check("detect warns on a primary it did not detach", "did not detach" in "\n".join(log), "\n".join(log[-12:]))
 
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
