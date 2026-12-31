@@ -153,6 +153,20 @@ patch_dirs() { local f hit="" any=""
   done < <(find "$1" -path '*/etc/config/inventory.xml' | sort)
   printf '%s' "${hit:-$any}"
 }
+need_opatch() { local v
+  v=$(unzip -p "$1" OPatch/version.txt 2>/dev/null | sed -n 's/^OPATCH_VERSION:\([0-9.]*\).*/\1/p')
+  [ -n "$v" ] || { say "WARN  cannot read the OPatch version inside $1"; return 0; }
+  [ "$(printf '%s\n' 12.2.0.1.52 "$v" | sort -V | head -1)" = 12.2.0.1.52 ] || die "OPatch $v is too old: the Release Update needs 12.2.0.1.52 or later (patch 6880880). Nothing was changed."
+  say "OPatch $v"
+}
+backup_grid() { local f="$STAGE_DIR/grid_home_before_patch.tar.gz" inv rc=0
+  [ -s "$f" ] && { say "Grid home backup already exists: $f"; return 0; }
+  inv=$(awk -F= '$1=="inventory_loc"{print $2}' /etc/oraInst.loc)
+  say "backing up the Grid home and the central inventory to $f"
+  tar -czpf "$f.part" "$GRID_HOME" "$inv" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || { rm -f "$f.part"; die "backup failed (tar $rc), check the free space in $STAGE_DIR. Nothing was changed."; }
+  mv "$f.part" "$f"
+}
 one_patch() { local r; r=$(patch_dirs "$1" "$2")
   [ -n "$r" ] && [ "$(printf '%s\n' "$r" | wc -l)" = 1 ] || return 1
   printf '%s\n' "$r"
@@ -606,7 +620,8 @@ sleep 60
 
     # ---- software
     add("s06_gi_prepare", "Grid patch: new OPatch and conflict analysis", "Software",
-        "Unpacks the Grid RU, replaces OPatch in the Grid home (old one is kept) and runs opatchauto -analyze. "
+        "Unpacks the Grid RU, backs up the Grid home to the staging folder, replaces OPatch (old one is kept) "
+        "and runs opatchauto -analyze. "
         "Nothing is patched yet. On failure read the opatchauto log named in the output.",
         PATCH_FUNCS + r"""
 GRU="$STAGE_DIR/gi_ru_zip"; OPZ="$STAGE_DIR/opatch_zip"
@@ -615,6 +630,8 @@ rm -rf "$STAGE_DIR/gi_ru"; mkdir -p "$STAGE_DIR/gi_ru"; chown "$GRID_USER" "$STA
 run runuser -u "$GRID_USER" -- unzip -q -o "$(ls "$GRU"/*.zip | head -1)" -d "$STAGE_DIR/gi_ru"
 P=$(gi_ru_dir "$STAGE_DIR/gi_ru") || die "no Grid Release Update inside this zip; OPatch was not changed"
 say "Grid Release Update: $P"
+need_opatch "$(ls "$OPZ"/*.zip | head -1)"
+backup_grid
 if [ ! -d "$GRID_HOME/OPatch.before_oub" ]; then run mv "$GRID_HOME/OPatch" "$GRID_HOME/OPatch.before_oub"; else rm -rf "$GRID_HOME/OPatch"; fi
 run unzip -q -o "$(ls "$OPZ"/*.zip | head -1)" -d "$GRID_HOME"
 run chown -R "$GRID_USER:$(stat -c %G "$GRID_HOME/bin")" "$GRID_HOME/OPatch"
@@ -649,6 +666,7 @@ run mkdir -p "$NEW_HOME"; run chown "$ORA_USER:$INVG" "$(dirname "$NEW_HOME")" "
 rm -rf "$STAGE_DIR/db_ru"; mkdir -p "$STAGE_DIR/db_ru"; chown "$ORA_USER" "$STAGE_DIR/db_ru"
 if [ -n "$UNZIPPED" ]; then say "using the software already unzipped in $NEW_HOME"; run chown -R "$ORA_USER:$INVG" "$NEW_HOME"
 else run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_zip/*.zip | head -1)" -d "$NEW_HOME"; fi
+need_opatch "$(ls "$STAGE_DIR"/opatch_zip/*.zip | head -1)"
 run rm -rf "$NEW_HOME/OPatch"
 run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/opatch_zip/*.zip | head -1)" -d "$NEW_HOME"
 run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_ru_zip/*.zip | head -1)" -d "$STAGE_DIR/db_ru"

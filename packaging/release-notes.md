@@ -1,7 +1,9 @@
 Download the `.exe` file and run it. One file, nothing else to install.
 
-- Fixes 3.5.x: the Grid patch step refused a correct patch zip.
-- Combo patches (OJVM + GI RU) work: choose the same zip for the Database RU and the Grid RU. The program picks the
-  GI RU for the Grid home and the DB, OCW and OJVM Release Updates for the 19c database home.
+Checked against the READMEs of patches 40121665, 39922757 and 39803650 (19.33):
+
+- The OPatch zip must be 12.2.0.1.52 or later; an older one is refused before anything changes.
+- The Grid home and central inventory are backed up to the staging folder before the Grid patch.
+- Includes the combo patch support of 3.6.0.
 
 The Grid patch, software install and fail over steps have not been run against a real Oracle server by the program.

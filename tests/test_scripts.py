@@ -310,6 +310,15 @@ for want, rel in (("Database Release Update", "999/222"), ("OCW Release Update",
     check("combo part: " + want, got == str(combo / "40121665" / rel), got)
 check("no GI RU in an image", sh("gi_ru_dir %s || echo none" % (combo / "40121665/111")) == "none")
 
+# OPatch minimum version
+import zipfile
+for ver, ok in (("12.2.0.1.51", False), ("12.2.0.1.52", True), ("12.2.0.1.100", True)):
+    z = tmp / ("opatch_%s.zip" % ver)
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("OPatch/version.txt", "OPATCH_VERSION:%s\n" % ver)
+    got = sh("say() { :; }; die() { echo DIE; exit 1; }; need_opatch %s && echo OK" % z)
+    check("OPatch " + ver, got == ("OK" if ok else "DIE"), got)
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
