@@ -49,6 +49,7 @@ class Project:
     opt_recompile: bool = True
     opt_dict_stats: bool = True               # AutoUpgrade only
     opt_drop_grp: bool = False                # AutoUpgrade only
+    opt_au_restart: bool = False              # AutoUpgrade only: after a failed upgrade, run it again from the beginning
     au_extra: str = ""                        # AutoUpgrade only, lines like upg1.name=value
     files: Dict[str, str] = field(default_factory=dict)
 
@@ -416,6 +417,37 @@ SQL
         confirm="This standby leaves Data Guard for good and becomes a separate read write database.")
 
 
+# used before a run from the beginning: the database must be in upgrade mode from the 19c home
+_RESTART_UPGRADE_MODE = r"""
+[ "$(sqv 'select status from v$instance;')" != OPEN ] || die "the database is open normally, not in upgrade mode: nothing was changed. Untick 'from the beginning'."
+pgrep -a java | grep -i autoupgrade && die "AutoUpgrade is still running: nothing was changed"
+pgrep -af '[c]atctl\.pl' && die "catctl is still running: nothing was changed"
+pf="$AU_DIR/logs/$SID/temp/during_upgrade_pfile_$SID.ora"
+[ -f "$pf" ] || die "no $pf: AutoUpgrade never started the upgrade here; untick 'from the beginning'"
+if [ ! -f "$NEW_HOME/dbs/spfile$SID.ora" ] && [ ! -f "$NEW_HOME/dbs/init$SID.ora" ]; then
+  cp "$pf" "$NEW_HOME/dbs/init$SID.ora" || die "cannot copy the upgrade pfile"
+  say "copied $pf to $NEW_HOME/dbs/init$SID.ora"
+fi
+say "restarting the database in upgrade mode from the 19c home"
+printf 'shutdown immediate\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" || true
+sq <<'SQL' || say "read the errors above"
+startup upgrade
+alter pluggable database all open upgrade;
+select status from v$instance;
+select name, open_mode from v$pdbs;
+SQL
+[ "$(sqv 'select status from v$instance;')" = "OPEN MIGRATE" ] || die "the database did not open in upgrade mode"
+[ "$(sqv "select count(*) from v\$pdbs where open_mode<>'MIGRATE';")" = 0 ] || die "not every PDB is open in upgrade mode"
+"""
+
+_AFTER_RESTART = r"""
+say "===== post-upgrade tasks that upgrade mode may leave to you (nothing is changed here) ====="
+grep "^$SID:" /etc/oratab || say "no oratab line for $SID"
+"$ORACLE_HOME/bin/srvctl" config database -db "$DBU" || say "srvctl cannot show this database"
+ls -l "$ORACLE_HOME/dbs" "$ORACLE_HOME/network/admin" || true
+"""
+
+
 def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
     add("s11_au_analyze", "AutoUpgrade: analyze", "Upgrade",
         "Checks the database and writes a report. Fix every ERROR before deploy. If it reports JOB_QUEUE_PROCESSES, "
@@ -433,29 +465,48 @@ if [ -n "$log" ] && grep -qE '\[Status\][[:space:]]+FAILURE' "$log"; then
 fi
 """).replace("@@R@@", _ready(p)), repeatable=True)
 
-    add("s12_au_deploy", "AutoUpgrade: upgrade to 19c", "Upgrade",
-        "Upgrades CDB$ROOT, PDB$SEED and the PDB. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
-        "In snapshot mode it refuses to start without a "
-        "guaranteed restore point. This takes long; closing the application does not stop it. On failure read the AutoUpgrade logs on the Logs page, fix "
-        "the cause and run the step again: AutoUpgrade resumes.",
-        au_pre + _ora(r"""
+    restart = p.opt_au_restart
+    body = r"""
 @@R@@
 @@G@@
 """.replace("@@R@@", _ready(p)).replace("@@G@@", _need_grp(p)) + cfg + r"""
 fra_check stop
-"$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode deploy -noconsole > "$AU_DIR/deploy_console.log" 2>&1 &
+@@CLEAR@@
+touch "$AU_DIR/run_start"
+"$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode @@MODE@@ -noconsole > "$AU_DIR/deploy_console.log" 2>&1 &
 pid=$!; seen=0
 show() { n=$(wc -l < "$AU_DIR/deploy_console.log"); [ "$n" -gt "$seen" ] && sed -n "$((seen+1)),${n}p" "$AU_DIR/deploy_console.log"; seen=$n; }
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   sleep 10; show; i=$((i+1))
-  if [ $((i % 6)) = 0 ]; then f="$AU_DIR/logs/cfgtoollogs/upgrade/auto/status/status.log"; [ -f "$f" ] && { say "----- status $(date +%T) -----"; tail -n 8 "$f"; }; fi
+  # only a status file written by this run: the one of an earlier run still says why that run failed
+  if [ $((i % 6)) = 0 ]; then f="$AU_DIR/logs/cfgtoollogs/upgrade/auto/status/status.log"; [ -f "$f" ] && [ "$f" -nt "$AU_DIR/run_start" ] && { say "----- status $(date +%T) -----"; tail -n 8 "$f"; }; fi
 done
 rc=0; wait "$pid" || rc=$?; show
 [ "$rc" = 0 ] || die "AutoUpgrade ended with code $rc"
 grep -qiE 'Jobs failed[[:space:]]*\[[1-9]' "$AU_DIR/deploy_console.log" && die "AutoUpgrade reports a failed job"
 grep -qiE 'Jobs finished[[:space:]]*\[1\]' "$AU_DIR/deploy_console.log" || die "AutoUpgrade did not report one finished job; check its logs"
-"""), confirm="This database will be upgraded to 19c.")
+"""
+    body = body.replace("@@MODE@@", "upgrade" if restart else "deploy")
+    body = body.replace("@@CLEAR@@", r"""say "removing the checkpoints of the failed run (its logs stay)"
+"$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -clear_recovery_data </dev/null || die "cannot clear the AutoUpgrade recovery data" """.rstrip() if restart else "")
+    pre = au_pre
+    if restart:
+        pre += r"""
+[ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME, so the upgrade has not started: untick 'from the beginning' on the Method page"
+CUR_HOME=$NEW_HOME
+"""
+        body = _RESTART_UPGRADE_MODE + body + _AFTER_RESTART
+    add("s12_au_deploy", "AutoUpgrade: upgrade to 19c" + (" (from the beginning)" if restart else ""), "Upgrade",
+        "Upgrades CDB$ROOT, PDB$SEED and the PDB. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
+        ("FROM THE BEGINNING is selected: it restarts the database in upgrade mode from the 19c home, removes the checkpoints of "
+         "AutoUpgrade and runs AutoUpgrade in upgrade mode. That mode does not do every post-upgrade task: read the end of the log. "
+         "If this run fails and you only want to continue it, untick the option first." if restart else
+         "In snapshot mode it refuses to start without a guaranteed restore point. This takes long; closing the application does "
+         "not stop it. On failure read the AutoUpgrade logs on the Logs page, fix the cause and run the step again: AutoUpgrade resumes. "
+         "If it keeps failing after a resume, tick 'from the beginning' on the Method page."),
+        pre + _ora(body), confirm="This database will be upgraded to 19c." if not restart else
+        "The database is restarted in upgrade mode and the whole upgrade runs again from the beginning.")
 
 
 def _dbua_steps(p: Project, add) -> None:

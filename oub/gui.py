@@ -396,7 +396,8 @@ class MainWindow(QMainWindow):
                           ("opt_timezone", "Upgrade the time zone file"),
                           ("opt_recompile", "Recompile invalid objects after the upgrade"),
                           ("opt_dict_stats", "Gather dictionary statistics before the upgrade (AutoUpgrade)"),
-                          ("opt_drop_grp", "Drop the tool's restore point after success (AutoUpgrade)")):
+                          ("opt_drop_grp", "Drop the tool's restore point after success (AutoUpgrade)"),
+                          ("opt_au_restart", "Upgrade again from the beginning, after a failed upgrade (AutoUpgrade)")):
             self.opts[key] = QCheckBox(text)
             v.addWidget(self.opts[key])
         self.grp_note = note = QLabel("The snapshot standby keeps its own guaranteed restore point whatever you choose here. It is the "
@@ -424,7 +425,7 @@ class MainWindow(QMainWindow):
         self.fo_grp.setVisible(failover)
         self.fo_broker.setVisible(failover)
         self.grp_note.setVisible(not failover)
-        for x in (self.opts["opt_dict_stats"], self.opts["opt_drop_grp"], self.au_extra_label, self.au_extra):
+        for x in (self.opts["opt_dict_stats"], self.opts["opt_drop_grp"], self.opts["opt_au_restart"], self.au_extra_label, self.au_extra):
             x.setVisible(au)
 
     def go(self, page):
