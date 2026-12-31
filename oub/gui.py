@@ -579,6 +579,10 @@ class MainWindow(QMainWindow):
             if missing:
                 QMessageBox.warning(self, "Files", "Choose these on the Files page:\n\n" + "\n".join(missing))
                 return
+            wrong = [w for w in plan_mod.wrong_files(self.project.files) if w.split(":")[0] not in self.skip_files]
+            if wrong:
+                QMessageBox.warning(self, "Files", "\n".join(wrong))
+                return
         if s.confirm:
             text, ok = QInputDialog.getText(self, "Confirm: " + s.title,
                                             "%s\n\nType the standby host name (%s) to run it:" % (s.confirm, self.project.hostname))

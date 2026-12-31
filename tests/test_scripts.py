@@ -288,6 +288,11 @@ check("detect marks a finished fail over", "OUB-DONE s10_failover" in "\n".join(
 run(fo, "s00_detect")
 check("detect warns on a primary it did not detach", "did not detach" in "\n".join(log), "\n".join(log[-12:]))
 
+check("grid home image refused as Grid RU", steps.wrong_files({"gi_ru_zip": "C:\\x\\LINUX.X64_193000_grid_home.zip"}) != [])
+check("patch zips accepted", steps.wrong_files({"gi_ru_zip": "C:\\x\\p40121665_190000_Linux-x86-64.zip", "db_ru_zip": "server:/u02/p1_190000_Linux-x86-64.zip"}) == [])
+clock = next(s for s in steps.plan(steps.Project(address="x")) if s.id == "s05_clock")
+check("clock step without NTP only writes the hardware clock", clock.script.index("run hwclock --systohc") < clock.script.index("stop has"))
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

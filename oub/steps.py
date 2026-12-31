@@ -106,6 +106,13 @@ class Project:
                 "upg1.dictionary_stats_before=%s" % yn(self.opt_dict_stats)] + self.au_lines()
 
 
+def wrong_files(files: dict) -> list:
+    """An installation image chosen where a Release Update is wanted."""
+    return ["%s: %s is an installation image, not a Release Update" % (key, Path(files[key].replace("\\", "/")).name)
+            for key in ("db_ru_zip", "gi_ru_zip")
+            if re.search(r"(?i)linux\.x64_\d+_\w*home[^/\\]*\.zip$", files.get(key, ""))]
+
+
 def needed_files(p: "Project"):
     return [f for f in FILES if p.method == "autoupgrade" or f[0] != "autoupgrade_jar"]
 
@@ -459,7 +466,7 @@ if command -v chronyd >/dev/null && [ -n "$NTP_SERVER" ]; then
   off=$(chronyd -Q -t 15 "server $NTP_SERVER iburst" 2>&1 | awk '/System clock wrong by/ {print $(NF-2)}' | tail -1)
   if [ -n "$off" ] && awk -v o="$off" 'BEGIN{exit !(o<0?-o<5:o<5)}'; then echo "OUB-DONE s05_clock offset $off s"; else say "clock offset: ${off:-NTP server did not answer}"; fi
 elif chronyc tracking 2>/dev/null | grep -qE '^Leap status +: +Normal'; then echo "OUB-DONE s05_clock chrony is synchronised"
-else say "clock: not synchronised by chrony. Enter the NTP server on the Server page"; fi
+else say "clock: not synchronised by chrony. Enter an NTP server, or set the time by hand and run the clock step"; fi
 JAR_OK=""; ls "$STAGE_DIR"/autoupgrade_jar/*.jar >/dev/null 2>&1 && { JAR_OK=1; echo "OUB-NOFILE autoupgrade_jar"; }
 [ -n "$GI_OK" ] && [ -n "$DB_OK" ] && { @@JARTEST@@; } && echo "OUB-DONE s04_upload nothing left to copy"
 true
@@ -538,11 +545,18 @@ say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev
         "Uploads the files chosen on the Files page. A broken upload resumes; every file is verified with SHA-256.",
         kind="upload")
 
-    add("s05_clock", "Set the server clock from NTP", "Prepare",
+    add("s05_clock", "Set the server clock (NTP or by hand)", "Prepare",
         "Stops the database and Grid, sets the time from the NTP server, then starts Grid again. Skipped when the "
-        "clock is already right. If it fails, check that the NTP server answers from this host (chronyc sources).",
+        "clock is already right. Without an NTP server on the Server page, set the time by hand first: this step then "
+        "only writes it to the hardware clock, so it survives a reboot, and restarts nothing.",
         r"""
-[ -n "$NTP_SERVER" ] || die "enter the NTP server on the Server page"
+if [ -z "$NTP_SERVER" ]; then
+  say "no NTP server: the server time is taken as correct: $(date '+%F %T %Z')"
+  say "hardware clock before: $(hwclock -r 2>&1)"
+  run hwclock --systohc
+  say "hardware clock after: $(hwclock -r 2>&1)"
+  exit 0
+fi
 command -v chronyd >/dev/null || die "chrony is not installed"
 off=$(chronyd -Q -t 15 "server $NTP_SERVER iburst" 2>&1 | tee /dev/stderr | awk '/System clock wrong by/ {print $(NF-2)}' | tail -1)
 [ -n "$off" ] || die "the NTP server $NTP_SERVER did not answer; nothing was changed"
@@ -573,6 +587,7 @@ sleep 60
         r"""
 GRU="$STAGE_DIR/gi_ru_zip"; OPZ="$STAGE_DIR/opatch_zip"
 ls "$GRU"/*.zip >/dev/null 2>&1 || die "Grid RU zip is not uploaded"
+unzip -Z1 "$(ls "$GRU"/*.zip | head -1)" | grep -qE '^[0-9]+/' || die "this is not a Grid Release Update zip (no patch folder inside). Choose the patch zip on the Files page and copy it again. Nothing was changed."
 rm -rf "$STAGE_DIR/gi_ru"; mkdir -p "$STAGE_DIR/gi_ru"; chown "$GRID_USER" "$STAGE_DIR/gi_ru"
 run runuser -u "$GRID_USER" -- unzip -q -o "$(ls "$GRU"/*.zip | head -1)" -d "$STAGE_DIR/gi_ru"
 if [ ! -d "$GRID_HOME/OPatch.before_oub" ]; then run mv "$GRID_HOME/OPatch" "$GRID_HOME/OPatch.before_oub"; else rm -rf "$GRID_HOME/OPatch"; fi
