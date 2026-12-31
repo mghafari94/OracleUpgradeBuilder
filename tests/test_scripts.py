@@ -392,6 +392,16 @@ check("from the beginning runs", err == "", err + "\n" + "\n".join(log[-15:]))
 check("checkpoints cleared, then upgrade mode", "-clear_recovery_data" in ran.splitlines()[0] and "-mode upgrade" in ran.splitlines()[-1], ran)
 check("upgrade pfile copied to the new home", (new / "dbs" / ("init%s.ora" % rp.sid)).exists())
 
+# the job folder of a run in upgrade mode gets the pfile that catctl needs
+stub(new / "jdk/bin/java", 'case "$*" in *"-mode upgrade"*) d=$(dirname "$4")/logs/cdgraca/104; mkdir -p $d; sleep 4; [ -f $d/dbupgrade/during_upgrade_pfile_catctl.ora ] && echo "Jobs finished [1]" || echo "Jobs failed [1]" ;; *"-mode deploy"*) echo "Jobs finished [1]" ;; esac\n')
+# on a real server the Oracle owner creates these folders
+subprocess.run(["chown", "-R", user, str(tmp / "au")], check=True)
+err = run(rp, "s12_au_deploy")
+check("pfile is put into the folder of the new job", err == "" and (tmp / "au/logs/cdgraca/104/dbupgrade/during_upgrade_pfile_catctl.ora").exists(), err + "\n".join(log[-10:]))
+(tmp / "au/upgrade_mode").write_text("")
+err = run(proj, "s12_au_deploy")
+check("normal deploy refused after an unfinished run from the beginning", "from the beginning" in err, err)
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

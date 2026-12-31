@@ -475,19 +475,38 @@ fra_check stop
 touch "$AU_DIR/run_start"
 "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode @@MODE@@ -noconsole > "$AU_DIR/deploy_console.log" 2>&1 &
 pid=$!; seen=0
+# upgrade mode: catctl restarts the database with a pfile in the folder of the job, which AutoUpgrade does not
+# create in that mode. Put it there as soon as the folder of this run appears.
+place_pfile() {
+  local d src
+  for d in "$AU_DIR/logs/$SID"/[0-9]*; do
+    [ -d "$d" ] && [ "$d" -nt "$AU_DIR/run_start" ] && [ ! -f "$d/dbupgrade/during_upgrade_pfile_catctl.ora" ] || continue
+    src=$(ls -t "$AU_DIR/logs/$SID"/*/dbupgrade/during_upgrade_pfile_catctl.ora 2>/dev/null | head -1)
+    [ -n "$src" ] || src="$AU_DIR/logs/$SID/temp/during_upgrade_pfile_$SID.ora"
+    mkdir -p "$d/dbupgrade" && cp "$src" "$d/dbupgrade/during_upgrade_pfile_catctl.ora" && say "copied $src to $d/dbupgrade/during_upgrade_pfile_catctl.ora"
+  done
+}
+# on a failure, show the errors of the job that ran
+job_errors() {
+  local f; f=$(ls -t "$AU_DIR/logs/$SID"/[0-9]*/autoupgrade_err.log 2>/dev/null | head -1)
+  [ -n "$f" ] && [ "$f" -nt "$AU_DIR/run_start" ] && { say "----- last lines of $f -----"; grep -E 'ERROR|ORA-[0-9]|PLS-[0-9]|CAUSE|REASON' "$f" | tail -n 30; }
+  return 0
+}
 show() { n=$(wc -l < "$AU_DIR/deploy_console.log"); [ "$n" -gt "$seen" ] && sed -n "$((seen+1)),${n}p" "$AU_DIR/deploy_console.log"; seen=$n; }
 i=0
 while kill -0 "$pid" 2>/dev/null; do
-  sleep 10; show; i=$((i+1))
+  sleep 1; i=$((i+1))
+@@PLACE@@  [ $((i % 10)) = 0 ] && show
   # only a status file written by this run: the one of an earlier run still says why that run failed
-  if [ $((i % 6)) = 0 ]; then f="$AU_DIR/logs/cfgtoollogs/upgrade/auto/status/status.log"; [ -f "$f" ] && [ "$f" -nt "$AU_DIR/run_start" ] && { say "----- status $(date +%T) -----"; tail -n 8 "$f"; }; fi
+  if [ $((i % 60)) = 0 ]; then f="$AU_DIR/logs/cfgtoollogs/upgrade/auto/status/status.log"; [ -f "$f" ] && [ "$f" -nt "$AU_DIR/run_start" ] && { say "----- status $(date +%T) -----"; tail -n 8 "$f"; }; fi
 done
 rc=0; wait "$pid" || rc=$?; show
-[ "$rc" = 0 ] || die "AutoUpgrade ended with code $rc"
-grep -qiE 'Jobs failed[[:space:]]*\[[1-9]' "$AU_DIR/deploy_console.log" && die "AutoUpgrade reports a failed job"
+[ "$rc" = 0 ] || { job_errors; die "AutoUpgrade ended with code $rc"; }
+grep -qiE 'Jobs failed[[:space:]]*\[[1-9]' "$AU_DIR/deploy_console.log" && { job_errors; die "AutoUpgrade reports a failed job"; }
 grep -qiE 'Jobs finished[[:space:]]*\[1\]' "$AU_DIR/deploy_console.log" || die "AutoUpgrade did not report one finished job; check its logs"
 """
     body = body.replace("@@MODE@@", "upgrade" if restart else "deploy")
+    body = body.replace("@@PLACE@@", "  place_pfile\n" if restart else "")
     body = body.replace("@@CLEAR@@", r"""say "removing the checkpoints of the failed run (its logs stay)"
 "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -clear_recovery_data </dev/null || die "cannot clear the AutoUpgrade recovery data" """.rstrip() if restart else "")
     pre = au_pre
@@ -496,12 +515,15 @@ grep -qiE 'Jobs finished[[:space:]]*\[1\]' "$AU_DIR/deploy_console.log" || die "
 [ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME, so the upgrade has not started: untick 'from the beginning' on the Method page"
 CUR_HOME=$NEW_HOME
 """
-        body = _RESTART_UPGRADE_MODE + body + _AFTER_RESTART
+        body = _RESTART_UPGRADE_MODE + body + 'rm -f "$AU_DIR/upgrade_mode"\n' + _AFTER_RESTART
+        body = body.replace('touch "$AU_DIR/run_start"', 'touch "$AU_DIR/run_start" "$AU_DIR/upgrade_mode"')
+    else:
+        body = '[ ! -f "$AU_DIR/upgrade_mode" ] || die "the last run was from the beginning and did not finish: tick that option on the Method page; a normal deploy cannot continue it"\n' + body
     add("s12_au_deploy", "AutoUpgrade: upgrade to 19c" + (" (from the beginning)" if restart else ""), "Upgrade",
         "Upgrades CDB$ROOT, PDB$SEED and the PDB. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
         ("FROM THE BEGINNING is selected: it restarts the database in upgrade mode from the 19c home, removes the checkpoints of "
          "AutoUpgrade and runs AutoUpgrade in upgrade mode. That mode does not do every post-upgrade task: read the end of the log. "
-         "If this run fails and you only want to continue it, untick the option first." if restart else
+         "If this run fails, keep the option ticked: it then starts from the beginning again." if restart else
          "In snapshot mode it refuses to start without a guaranteed restore point. This takes long; closing the application does "
          "not stop it. On failure read the AutoUpgrade logs on the Logs page, fix the cause and run the step again: AutoUpgrade resumes. "
          "If it keeps failing after a resume, tick 'from the beginning' on the Method page."),
