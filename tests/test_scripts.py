@@ -147,6 +147,7 @@ check("snapshot standby is recognised", "OUB-DONE s10_snapshot" in out, out[-150
 (state / "role").write_text("PHYSICAL STANDBY"); (state / "grp").write_text("0")
 stub(grid / "OPatch/opatch", "echo '1;Database Release Update : 19.3.0.0.0 (1)'\n")
 run(proj, "s00_detect"); out = "\n".join(log)
+check("unpatched Grid version is printed correctly", "Grid home is at 19.3:" in out and "19.33" not in out, out[-800:])
 check("unpatched Grid and physical standby are not marked done", "OUB-DONE s07" not in out and "OUB-DONE s10" not in out)
 
 # a tool that reads stdin must not swallow the checks that follow it
@@ -158,6 +159,17 @@ stub(new / "bin/sqlplus", 'in=$(cat)\ncase "$in" in\n *version*) echo 12.2.0.1.0
 err = run(dp, "s12_dbua_upgrade")
 check("unfinished DBUA run is still reported when DBUA reads stdin", "did not finish" in "\n".join(log), err + "\n".join(log[-8:]))
 tab.write_text(tab_before) if tab_before is not None else tab.unlink()
+
+# broker warnings of other members must not stop the go / no-go checks
+(state / "role").write_text("PHYSICAL STANDBY")
+stub(old / "bin/sqlplus", 'in=$(cat)\ncase "$in" in\n *database_role*) echo "PHYSICAL STANDBY" ;;\n *compatible*) echo 12.2.0 ;;\n *db_recovery_file_dest*) echo +FRA ;;\n *dest_role*) echo prim ;;\nesac\n')
+own = state / "own"; own.write_text("SUCCESS"); own.chmod(0o666)
+stub(old / "bin/dgmgrl", 'case "$*" in\n *"show configuration"*) printf "Configuration Status:\\nWARNING\\n" ;;\n *prim*) printf "Database Status:\\nSUCCESS\\n" ;;\n *) printf "Database Status:\\n"; cat %s ;;\nesac\n' % own)
+run(proj, "s02_gate"); out = "\n".join(log)
+check("other standby warnings are only a warning", "FAIL  this standby" not in out and "PASS  this standby" in out and "WARN  broker configuration is WARNING" in out and "PASS  primary prim" in out, out[-900:])
+own.write_text("ERROR")
+run(proj, "s02_gate"); out = "\n".join(log)
+check("an error on this standby fails", "FAIL  this standby is ERROR" in out, out[-900:])
 
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))

@@ -454,6 +454,10 @@ class MainWindow(QMainWindow):
             setattr(p, key, box.isChecked())
         p.au_extra = self.au_extra.toPlainText().strip()
         p.files = {k: e.text() for k, e in self.files.items() if e.text()}
+        # the scripts compare with "hostname -s", so a domain typed here is dropped
+        p.hostname, p.primary_hostname = p.hostname.split(".")[0], p.primary_hostname.split(".")[0]
+        for key in ("hostname", "primary_hostname"):
+            self.inputs[key].setText(getattr(p, key))
         problems = p.problems()
         if problems:
             if not quiet:

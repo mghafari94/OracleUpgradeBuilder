@@ -1,8 +1,9 @@
 Download `OracleUpgradeBuilder.exe` and run it. One file, nothing else to install.
 
-- Step 00 lists the Data Guard members and marks work that is already done.
-- Files already on the server can be given as `server:/full/path.zip`.
-- AutoUpgrade or DBUA, with options.
-- Upgrades a snapshot standby only (test upgrade).
+Fixes in this version:
+- Detection printed a wrong Grid home version (19.3 was shown as 19.33).
+- A host name typed with its domain is accepted.
+- The go / no-go step no longer fails because another standby has a broker warning.
+- The clock step is recognised as done when chrony is synchronised and no NTP server is entered.
 
-Not yet run against a real Oracle server. Run step 00 first and check its log.
+Not yet fully run against a real Oracle server.

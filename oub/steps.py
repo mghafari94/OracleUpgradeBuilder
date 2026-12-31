@@ -284,7 +284,8 @@ ru_of() { runuser -u "$2" -- "$1/OPatch/opatch" lspatches -oh "$1" 2>/dev/null |
 say "preinstall package: $(rpm -q oracle-database-preinstall-19c 2>/dev/null || echo 'not installed')"
 GI_OK=""; g=$(ru_of "$GRID_HOME" "$GRID_USER")
 if [ -n "$g" ] && [ "$g" -ge 21 ]; then GI_OK=1; echo "OUB-DONE s06_gi_prepare Grid home is at 19.$g"; echo "OUB-DONE s07_gi_apply Grid home is at 19.$g"; echo "OUB-NOFILE gi_ru_zip"
-else say "Grid home release update: ${g:+19.$g}${g:-not readable or none}"; fi
+elif [ -n "$g" ]; then say "Grid home is at 19.$g: it needs release update 19.21 or later (steps Grid patch)"
+else say "Grid home release update: not readable or none"; fi
 DB_OK=""; inv=$(awk -F= '$1=="inventory_loc"{print $2}' /etc/oraInst.loc 2>/dev/null)
 if [ -x "$NEW_HOME/bin/oracle" ] && grep -q "LOC=\"$NEW_HOME\"" "$inv/ContentsXML/inventory.xml" 2>/dev/null; then
   d=$(ru_of "$NEW_HOME" "$ORA_USER"); echo "OUB-NOFILE db_zip"
@@ -296,7 +297,8 @@ else say "no 19c software in $NEW_HOME"; fi
 if command -v chronyd >/dev/null && [ -n "$NTP_SERVER" ]; then
   off=$(chronyd -Q -t 15 "server $NTP_SERVER iburst" 2>&1 | awk '/System clock wrong by/ {print $(NF-2)}' | tail -1)
   if [ -n "$off" ] && awk -v o="$off" 'BEGIN{exit !(o<0?-o<5:o<5)}'; then echo "OUB-DONE s05_clock offset $off s"; else say "clock offset: ${off:-NTP server did not answer}"; fi
-fi
+elif chronyc tracking 2>/dev/null | grep -qE '^Leap status +: +Normal'; then echo "OUB-DONE s05_clock chrony is synchronised"
+else say "clock: not synchronised by chrony. Enter the NTP server on the Server page"; fi
 JAR_OK=""; ls "$STAGE_DIR"/autoupgrade_jar/*.jar >/dev/null 2>&1 && { JAR_OK=1; echo "OUB-NOFILE autoupgrade_jar"; }
 [ -n "$GI_OK" ] && [ -n "$DB_OK" ] && { @@JARTEST@@; } && echo "OUB-DONE s04_upload nothing left to copy"
 true
@@ -335,7 +337,13 @@ case "$c" in 12.2*) check ok "compatible=$c (never change it)" ;; *) check no "c
 f=$(sqv "select value from v\$parameter where name='db_recovery_file_dest';")
 [ -n "$f" ] && check ok "FRA is $f" || check no "no FRA configured"
 out=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show configuration" 2>&1); printf '%s\n' "$out"
-printf '%s' "$out" | grep -A1 'Configuration Status' | grep -q SUCCESS && check ok "broker configuration SUCCESS" || check no "broker configuration is not SUCCESS"
+# other standbys may have warnings: what matters here is this standby and the primary
+cfg_st=$(printf '%s\n' "$out" | grep -A1 'Configuration Status' | grep -oE 'SUCCESS|WARNING|ERROR|DISABLED' | head -1)
+[ "$cfg_st" = SUCCESS ] && check ok "broker configuration SUCCESS" || say "WARN  broker configuration is ${cfg_st:-unknown}: check the other members before you go on"
+dbstatus() { "$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$1'" 2>&1 | tee /dev/stderr | grep -A1 'Database Status' | grep -oE 'SUCCESS|WARNING|ERROR|DISABLED' | head -1; }
+s=$(dbstatus "$DBU"); [ "$s" = SUCCESS ] && check ok "this standby is SUCCESS in the broker" || check no "this standby is ${s:-unknown} in the broker"
+pdb=$(sqv "select db_unique_name from v\$dataguard_config where dest_role='PRIMARY DATABASE';")
+s=$(dbstatus "$pdb"); case "$s" in SUCCESS) check ok "primary $pdb is SUCCESS in the broker" ;; WARNING) say "WARN  primary $pdb has warnings, read them above" ;; *) check no "primary $pdb is ${s:-unknown} in the broker" ;; esac
 d=$(dirname "$NEW_HOME"); while [ ! -d "$d" ]; do d=$(dirname "$d"); done
 g=$(df -BG --output=avail "$d" | tail -1 | tr -dc 0-9); [ "$g" -ge 40 ] && check ok "${g} GB free for the 19c home and staging" || check no "only ${g} GB free under $d, 40 GB wanted"
 say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev/null || echo 'not readable by this user')"
