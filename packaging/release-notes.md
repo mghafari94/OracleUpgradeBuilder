@@ -1,9 +1,6 @@
 Download the `.exe` file and run it. One file, nothing else to install.
 
-Checked against the READMEs of patches 40121665, 39922757 and 39803650 (19.33):
+- Fixes 3.7.0: opatchauto refused to run from /root, so the Grid patch analysis failed. Nothing had been patched.
+- Run the Grid patch analysis step again; the existing Grid home backup is kept and not repeated.
 
-- The OPatch zip must be 12.2.0.1.52 or later; an older one is refused before anything changes.
-- The Grid home and central inventory are backed up to the staging folder before the Grid patch.
-- Includes the combo patch support of 3.6.0.
-
-The Grid patch, software install and fail over steps have not been run against a real Oracle server by the program.
+The Grid patch, software install and fail over steps have not all been run against a real Oracle server by the program.

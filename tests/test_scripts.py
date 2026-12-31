@@ -319,6 +319,11 @@ for ver, ok in (("12.2.0.1.51", False), ("12.2.0.1.52", True), ("12.2.0.1.100", 
     got = sh("say() { :; }; die() { echo DIE; exit 1; }; need_opatch %s && echo OK" % z)
     check("OPatch " + ver, got == ("OK" if ok else "DIE"), got)
 
+# opatchauto must not start in /root or /
+for st in steps.plan(proj):
+    if st.id in ("s06_gi_prepare", "s07_gi_apply"):
+        check(st.id + " leaves /root before opatchauto", 0 <= st.script.find('cd "$STAGE_DIR/gi_ru"') < st.script.find('OPatch/opatchauto" apply'))
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

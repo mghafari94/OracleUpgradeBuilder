@@ -635,6 +635,7 @@ backup_grid
 if [ ! -d "$GRID_HOME/OPatch.before_oub" ]; then run mv "$GRID_HOME/OPatch" "$GRID_HOME/OPatch.before_oub"; else rm -rf "$GRID_HOME/OPatch"; fi
 run unzip -q -o "$(ls "$OPZ"/*.zip | head -1)" -d "$GRID_HOME"
 run chown -R "$GRID_USER:$(stat -c %G "$GRID_HOME/bin")" "$GRID_HOME/OPatch"
+cd "$STAGE_DIR/gi_ru" || die "cannot enter $STAGE_DIR/gi_ru"  # opatchauto refuses to run from /root or /
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME" -analyze
 """)
 
@@ -644,6 +645,7 @@ run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME" -analyze
         PATCH_FUNCS + r"""
 P=$(gi_ru_dir "$STAGE_DIR/gi_ru") || die "run the Grid prepare step first"
 say "Grid Release Update: $P"
+cd "$STAGE_DIR/gi_ru" || die "cannot enter $STAGE_DIR/gi_ru"  # opatchauto refuses to run from /root or /
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME"
 run runuser -u "$GRID_USER" -- "$GRID_HOME/OPatch/opatch" lspatches -oh "$GRID_HOME"
 run "$GRID_HOME/bin/crsctl" stat res -t
