@@ -96,6 +96,13 @@ check("deploy runs with snapshot standby and restore point", err == "", err + "\
 stub(new / "jdk/bin/java", "echo 'Jobs finished [0]'; echo 'Jobs failed [1]'\n")
 err = run(proj, "s12_au_deploy")
 check("failed AutoUpgrade job is reported", "failed job" in err, err)
+au_status = 'd=$(dirname "$4")/logs/cfgtoollogs/upgrade/auto/status; mkdir -p $d; printf "[Status]        %s\\n" > $d/status.log\n'
+stub(new / "jdk/bin/java", au_status % "FAILURE")
+err = run(proj, "s11_au_analyze")
+check("analyze with a manual error fails the step", "cannot fix" in err, err + "\n".join(log[-6:]))
+stub(new / "jdk/bin/java", au_status % "SUCCESS")
+err = run(proj, "s11_au_analyze")
+check("clean analyze passes", err == "", err + "\n".join(log[-6:]))
 (state / "role").write_text("PHYSICAL STANDBY"); (state / "grp").write_text("0")
 err = run(proj, "s10_snapshot", password="")
 check("password required", "password" in err, err)

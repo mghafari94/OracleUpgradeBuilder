@@ -402,6 +402,10 @@ rc=0; "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode analyze -noconsole 
 log=$(ls -t "$AU_DIR"/logs/cfgtoollogs/upgrade/auto/status/status.log 2>/dev/null | head -1); [ -n "$log" ] && cat "$log"
 rep=$(find "$AU_DIR/logs/$SID" -name '*preupgrade*.log' 2>/dev/null | sort | tail -1); [ -n "$rep" ] && { say "----- $rep -----"; cat "$rep"; }
 [ "$rc" = 0 ] || die "analyze ended with code $rc"
+# AutoUpgrade exits 0 even when a check failed that it cannot fix itself
+if [ -n "$log" ] && grep -qE '\[Status\][[:space:]]+FAILURE' "$log"; then
+  die "analyze found errors that AutoUpgrade cannot fix: see 'manual intervention needed' above, fix them and run this step again"
+fi
 """).replace("@@R@@", _ready(p)), repeatable=True)
 
     add("s12_au_deploy", "AutoUpgrade: upgrade to 19c", "Upgrade",
