@@ -167,6 +167,15 @@ backup_grid() { local f="$STAGE_DIR/grid_home_before_patch.tar.gz" inv rc=0
   [ "$rc" -le 1 ] || { rm -f "$f.part"; die "backup failed (tar $rc), check the free space in $STAGE_DIR. Nothing was changed."; }
   mv "$f.part" "$f"
 }
+# orabase needs ORACLE_HOME, otherwise it prints a message instead of a path: accept only an existing folder
+oracle_base() { local b
+  b=$(runuser -u "$ORA_USER" -- env ORACLE_HOME="$OLD_HOME" "$OLD_HOME/bin/orabase" 2>/dev/null | tail -1)
+  case "$b" in /*) [ -d "$b" ] && { printf '%s\n' "$b"; return 0; } ;; esac
+  case "$NEW_HOME" in */product/*) b=${NEW_HOME%%/product/*}; [ -d "$b" ] && { printf '%s\n' "$b"; return 0; } ;; esac
+  return 1
+}
+# OPatch keeps one folder per applied patch in the home, also in a home that is not installed yet
+in_home() { [ -d "$1/inventory/oneoffs/${2##*/}" ]; }
 one_patch() { local r; r=$(patch_dirs "$1" "$2")
   [ -n "$r" ] && [ "$(printf '%s\n' "$r" | wc -l)" = 1 ] || return 1
   printf '%s\n' "$r"
@@ -661,7 +670,8 @@ INV=$(awk -F= '$1=="inventory_loc"{print $2}' /etc/oraInst.loc); INVG=$(awk -F= 
 grp() { sed -n "s/^#define SS_$1_GRP \"\\(.*\\)\".*/\\1/p" "$OLD_HOME/rdbms/lib/config.c"; }
 DBA=$(grp DBA); OPER=$(grp OPER); BKP=$(grp BKP); DGD=$(grp DGD); KMT=$(grp KMT); RAC=$(grp RAC)
 [ -n "$DBA" ] || die "cannot read the OS groups from $OLD_HOME/rdbms/lib/config.c"
-OBASE=$(runuser -u "$ORA_USER" -- "$OLD_HOME/bin/orabase"); [ -n "$OBASE" ] || die "cannot read ORACLE_BASE"
+OBASE=$(oracle_base) || die "cannot find ORACLE_BASE of the 12.2 home; nothing was changed"
+say "ORACLE_BASE: $OBASE"
 UNZIPPED=""; [ -f "$NEW_HOME/runInstaller" ] && UNZIPPED=1
 [ -z "$UNZIPPED" ] && [ -e "$NEW_HOME/bin/oracle" ] && die "$NEW_HOME holds an unfinished installation; check it and remove it by hand"
 run mkdir -p "$NEW_HOME"; run chown "$ORA_USER:$INVG" "$(dirname "$NEW_HOME")" "$NEW_HOME"
@@ -681,6 +691,13 @@ for want in 'OCW Release Update' 'OJVM Release Update'; do
   if x=$(one_patch "$STAGE_DIR/db_ru" "$want"); then ONEOFFS+="${ONEOFFS:+,}$x"; else say "not in this zip (or not unique): $want"; fi
 done
 say "Database Release Update: $RU"; say "also applied: ${ONEOFFS:-nothing}"
+# a repeated run: leave out what an earlier run already put into the home
+PATCH_ARGS=(); MISSING=""
+in_home "$NEW_HOME" "$RU" || PATCH_ARGS+=(-applyRU "$RU")
+IFS=, read -ra ONE <<< "$ONEOFFS"
+for x in "${ONE[@]}"; do in_home "$NEW_HOME" "$x" || MISSING+="${MISSING:+,}$x"; done
+[ -z "$MISSING" ] || PATCH_ARGS+=(-applyOneOffs "$MISSING")
+[ "${#PATCH_ARGS[@]}" -gt 0 ] || say "all patches are already in the home: running the installer only"
 RSP="$STAGE_DIR/db_install.rsp"
 cat > "$RSP" <<RSPEOF
 oracle.install.responseFileVersion=/oracle/install/rspfmt_dbinstall_response_schema_v19.0.0
@@ -699,7 +716,7 @@ oracle.install.db.OSRACDBA_GROUP=${RAC:-$DBA}
 RSPEOF
 chown "$ORA_USER" "$RSP"; cat "$RSP"
 rc=0
-cd /tmp; runuser -u "$ORA_USER" -- env CV_ASSUME_DISTID=OEL7.6 "$NEW_HOME/runInstaller" -silent -waitforcompletion -responseFile "$RSP" -applyRU "$RU" ${ONEOFFS:+-applyOneOffs "$ONEOFFS"} || rc=$?
+cd /tmp; runuser -u "$ORA_USER" -- env CV_ASSUME_DISTID=OEL7.6 "$NEW_HOME/runInstaller" -silent -waitforcompletion -responseFile "$RSP" ${PATCH_ARGS[@]+"${PATCH_ARGS[@]}"} || rc=$?
 [ "$rc" = 0 ] || [ "$rc" = 6 ] || die "runInstaller ended with code $rc"
 run "$NEW_HOME/root.sh"
 run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME"

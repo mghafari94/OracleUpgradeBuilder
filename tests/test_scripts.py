@@ -324,6 +324,18 @@ for st in steps.plan(proj):
     if st.id in ("s06_gi_prepare", "s07_gi_apply"):
         check(st.id + " leaves /root before opatchauto", 0 <= st.script.find('cd "$STAGE_DIR/gi_ru"') < st.script.find('OPatch/opatchauto" apply'))
 
+# ORACLE_BASE and a repeated software install
+base = tmp / "obase"; old = base / "product/12.2.0/db"; (old / "bin").mkdir(parents=True)
+stub(old / "bin/orabase", 'if [ "${ORACLE_HOME:-}" = "%s" ]; then echo "%s"; else echo "Oracle home environment variable not set"; fi\n' % (old, base))
+pre = 'runuser() { shift 3; "$@"; }; ORA_USER=x; OLD_HOME=%s; NEW_HOME=%s/product/19.0.0/db\n' % (old, base)
+check("ORACLE_BASE from orabase", sh(pre + "oracle_base") == str(base), sh(pre + "oracle_base"))
+stub(old / "bin/orabase", "echo 'Oracle home environment variable not set'\n")
+check("ORACLE_BASE never takes a message", sh(pre + "oracle_base") == str(base), sh(pre + "oracle_base"))
+(base / "product/19.0.0/db/inventory/oneoffs/222").mkdir(parents=True)
+h = base / "product/19.0.0/db"
+check("applied patch is seen in the home", sh("in_home %s /x/222 && echo yes" % h) == "yes")
+check("missing patch is not", sh("in_home %s /x/333 || echo no" % h) == "no")
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
