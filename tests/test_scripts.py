@@ -343,6 +343,32 @@ h = base / "product/19.0.0/db"
 check("applied patch is seen in the home", sh("in_home %s /x/222 && echo yes" % h) == "yes")
 check("missing patch is not", sh("in_home %s /x/333 || echo no" % h) == "no")
 
+# room in the recovery area before an upgrade
+import subprocess
+fra = steps.ORA_FUNCS[steps.ORA_FUNCS.index("fra_check()"):]
+
+
+def run_fra(row, asm, mode):
+    code = ('set -euo pipefail\nsay() { echo "$*"; }; die() { echo "DIE $*"; exit 1; }\n'
+            'sqv() { case "$1" in *asm_diskgroup*) echo "%s" ;; *) echo "%s" ;; esac; }\n' % (asm, row)) + fra + "fra_check " + mode
+    r = subprocess.run(["bash", "-c", code], capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+rc, o = run_fra("+FRA|3072|500|0", "2000", "stop")
+check("enough recovery area passes", rc == 0 and "PASS" in o and "room for new files 2000 GB" in o, o)
+rc, o = run_fra("+FRA|3072|3000|0", "2000", "stop")
+check("full recovery area stops the upgrade", rc == 1 and "72 GB free" in o, o)
+rc, o = run_fra("+FRA|3072|3000|500", "2000", "stop")
+check("reclaimable space counts", rc == 0 and "PASS" in o, o)
+rc, o = run_fra("+FRA|3072|500|0", "-5", "stop")
+check("full disk group stops the upgrade", rc == 1, o)
+rc, o = run_fra("+FRA|3072|3000|0", "2000", "warn")
+check("analyze only warns", rc == 0 and "WARN" in o, o)
+rc, o = run_fra("ORA-01034: ORACLE not available", "", "stop")
+check("unreadable recovery area does not block a resume", rc == 0 and "WARN" in o, o)
+check("the upgrade steps check the recovery area", all("fra_check stop" in script(replace(proj, method=m), i) for m, i in (("autoupgrade", "s12_au_deploy"), ("dbua", "s12_dbua_upgrade"))))
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

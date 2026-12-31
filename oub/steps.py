@@ -207,6 +207,8 @@ say "host=$H sid=$SID home=$CUR_HOME oracle_user=$ORA_USER grid_user=$GRID_USER"
     return out
 
 
+FRA_MIN_GB = 100   # free room in the recovery area that an upgrade needs before it starts
+
 # helpers available inside a child script that runs as the Oracle owner
 ORA_FUNCS = r"""
 export ORACLE_HOME="$CUR_HOME" ORACLE_SID="$SID" LD_LIBRARY_PATH="$CUR_HOME/lib" PATH="$CUR_HOME/bin:$PATH"
@@ -220,7 +222,29 @@ sqv() {  # one value
 role() { sqv 'select database_role from v$database;'; }
 detached() { [ "$(sqv "select upper(value) from v\$parameter where name='log_archive_config';")" = NODG_CONFIG ]; }
 remote_dests() { printf "set pages 0 feedback off\nselect name from v\$parameter where regexp_like(name,'^log_archive_dest_[0-9]+\$') and upper(value) like '%%SERVICE=%%';\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | grep -oE '^log_archive_dest_[0-9]+'; }
-"""
+fra_check() {  # $1 = stop | warn : room in the recovery area for the redo of the upgrade
+  local row name lim used rec free dg asm min=@@FRAMIN@@
+  row=$(sqv "select name||'|'||round(space_limit/1073741824)||'|'||round(space_used/1073741824)||'|'||round(space_reclaimable/1073741824) from v\$recovery_file_dest;") || row=""
+  if ! printf '%s\n' "$row" | grep -qE '^[^|]+\|[0-9]+\|[0-9]+\|[0-9]+$'; then
+    say "WARN  recovery area: cannot read v\$recovery_file_dest (${row:-no row}); check its free space yourself"; return 0
+  fi
+  IFS='|' read -r name lim used rec <<<"$row"
+  free=$((lim - used))
+  case "$name" in +*)
+    dg=${name#+}; dg=${dg%%/*}
+    asm=$(sqv "select trunc(usable_file_mb/1024) from v\$asm_diskgroup where name=upper('$dg');") || asm=""
+    if printf '%s\n' "$asm" | grep -qE '^-?[0-9]+$'; then
+      say "disk group $dg: $asm GB usable"; [ "$asm" -ge "$free" ] || free=$asm
+    fi ;;
+  esac
+  free=$((free + rec))
+  say "recovery area $name: limit $lim GB, used $used GB, reclaimable $rec GB, room for new files $free GB (at least $min GB wanted)"
+  if [ "$free" -ge "$min" ]; then say "PASS  recovery area"
+  elif [ "$1" = stop ]; then die "recovery area has $free GB free, less than $min GB: free space or enlarge it, then run this step again"
+  else say "WARN  recovery area has $free GB free, less than $min GB: the upgrade step will refuse to start"
+  fi
+}
+""".replace("@@FRAMIN@@", str(FRA_MIN_GB))
 
 _ENV = ('CUR_HOME="$CUR_HOME" SID="$SID" OLD_HOME="$OLD_HOME" NEW_HOME="$NEW_HOME" GRID_HOME="$GRID_HOME" '
         'STAGE_DIR="$STAGE_DIR" AU_DIR="$AU_DIR" DBU="$DB_UNIQUE_NAME" CONNECT_ID="$CONNECT_ID" '
@@ -398,6 +422,7 @@ def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
         "decide whether to raise it for the upgrade; jobs will then be able to run.",
         au_pre + _ora(cfg + r"""
 @@R@@
+fra_check warn
 rc=0; "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode analyze -noconsole || rc=$?
 log=$(ls -t "$AU_DIR"/logs/cfgtoollogs/upgrade/auto/status/status.log 2>/dev/null | head -1); [ -n "$log" ] && cat "$log"
 rep=$(find "$AU_DIR/logs/$SID" -name '*preupgrade*.log' 2>/dev/null | sort | tail -1); [ -n "$rep" ] && { say "----- $rep -----"; cat "$rep"; }
@@ -409,13 +434,15 @@ fi
 """).replace("@@R@@", _ready(p)), repeatable=True)
 
     add("s12_au_deploy", "AutoUpgrade: upgrade to 19c", "Upgrade",
-        "Upgrades CDB$ROOT, PDB$SEED and the PDB. In snapshot mode it refuses to start without a "
+        "Upgrades CDB$ROOT, PDB$SEED and the PDB. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
+        "In snapshot mode it refuses to start without a "
         "guaranteed restore point. This takes long; closing the application does not stop it. On failure read the AutoUpgrade logs on the Logs page, fix "
         "the cause and run the step again: AutoUpgrade resumes.",
         au_pre + _ora(r"""
 @@R@@
 @@G@@
 """.replace("@@R@@", _ready(p)).replace("@@G@@", _need_grp(p)) + cfg + r"""
+fra_check stop
 "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode deploy -noconsole > "$AU_DIR/deploy_console.log" 2>&1 &
 pid=$!; seen=0
 show() { n=$(wc -l < "$AU_DIR/deploy_console.log"); [ "$n" -gt "$seen" ] && sed -n "$((seen+1)),${n}p" "$AU_DIR/deploy_console.log"; seen=$n; }
@@ -437,6 +464,7 @@ def _dbua_steps(p: Project, add) -> None:
         "Server logs page.",
         _ora(r"""
 @@R@@
+fra_check warn
 "$NEW_HOME/bin/dbua" -silent -executePreReqs -sid "$SID" -oracleHome "$OLD_HOME" || die "DBUA prerequisite checks failed"
 """).replace("@@R@@", _ready(p)), repeatable=True)
 
@@ -445,12 +473,14 @@ def _dbua_steps(p: Project, add) -> None:
     options = "-createGRP %s -upgradeTimezone %s -recompile_invalid_objects %s" % (
         flag(p.opt_grp), flag(p.opt_timezone), flag(p.opt_recompile))
     add("s12_dbua_upgrade", "DBUA: upgrade to 19c", "Upgrade",
-        "Runs DBUA in silent mode. In snapshot mode it refuses to start without the restore point. This takes long; "
+        "Runs DBUA in silent mode. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
+        "In snapshot mode it refuses to start without the restore point. This takes long; "
         "closing the application does not stop it. On failure read the DBUA logs before doing anything else.",
         _ora(r"""
 @@R@@
 @@G@@
 grep -q "^$SID:$OLD_HOME:" /etc/oratab || [ "$CUR_HOME" = "$NEW_HOME" ] || die "/etc/oratab needs the line $SID:$OLD_HOME:N"
+fra_check stop
 "$NEW_HOME/bin/dbua" -silent -sid "$SID" -oracleHome "$OLD_HOME" @@OPTIONS@@ || die "DBUA ended with an error"
 export ORACLE_HOME="$NEW_HOME" LD_LIBRARY_PATH="$NEW_HOME/lib"
 v=$(sqv 'select version from v$instance;'); case "$v" in 19.*) say "instance version $v" ;; *) die "instance version is '$v', the upgrade did not finish" ;; esac
