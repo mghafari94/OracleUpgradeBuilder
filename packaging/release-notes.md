@@ -1,8 +1,6 @@
 Download the `.exe` file and run it. One file, nothing else to install.
 
-- New step "Check for known upgrade blockers" (read only, every container): broken column names in SYS/XDB views, running privilege captures, Multimedia synonyms left without Multimedia.
-- New step "Drop broken Multimedia synonyms" (ORA-65047 at the end of the upgrade).
-- A failed run that was started from the beginning can now be continued: untick the option and run the upgrade step again.
-- The step numbers after the failover step move by two. Steps already done stay done.
+- Fix: continuing a failed upgrade was refused with "the database is open normally" although the upgrade was not finished. The step now checks the containers and restarts the database in upgrade mode.
+- No other step changed. Steps already done stay done.
 
-The upgrade step has not been run against a real Oracle server by the program. The program still refuses a primary database.
+The upgrade step has not been run to the end against a real Oracle server by the program.

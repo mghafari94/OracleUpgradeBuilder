@@ -409,6 +409,16 @@ stub(Path(proj.old_home) / "bin/sqlplus", 'in=$(cat)\ncase "$in" in\n *database_
 err = run(proj, "s12_au_deploy")
 check("after success the normal deploy is back", err == "" and "-mode deploy" in (state / "java.log").read_text().splitlines()[-1], err)
 
+# the database was left open normally by the failed run
+(tmp / "au/upgrade_mode").write_text(""); os.chmod(tmp / "au/upgrade_mode", 0o666)
+(state / "inst").write_text("OPEN"); os.chmod(state / "inst", 0o666)
+(state / "java.log").write_text("")
+op = 'in=$(cat)\ncase "$in" in\n *"startup upgrade"*) echo "OPEN MIGRATE" > %s/inst ;;\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *dba_registry*) echo 0 ;;\n *open_mode*"<>"*) echo 0 ;;\n *"status from v"*) cat %s/inst ;;\n *database_role*) echo "SNAPSHOT STANDBY" ;;\n *guarantee*) echo 1 ;;\nesac\n' % (state, state)
+stub(new / "bin/sqlplus", op); stub(Path(proj.old_home) / "bin/sqlplus", op)
+err = run(proj, "s12_au_deploy")
+ran = (state / "java.log").read_text()
+check("an unfinished run is continued although the database is open normally", err == "" and "-mode upgrade" in ran, err + ran + "\n".join(log[-10:]))
+
 # known blockers
 bl = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *"select object_name from dba_objects"*) [ -f %s/syn ] && echo ORA_SI_MKSTILLIMAGE ;;\n *"select count(*) from dba_objects"*) [ -f %s/syn ] && echo 1 || echo 0 ;;\n *"drop public synonym"*) rm -f %s/syn ;;\n *"select count(*)"*) echo 0 ;;\nesac\n' % (state, state, state, state)
 stub(new / "bin/sqlplus", bl); stub(Path(proj.old_home) / "bin/sqlplus", bl)

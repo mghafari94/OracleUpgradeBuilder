@@ -417,9 +417,29 @@ SQL
         confirm="This standby leaves Data Guard for good and becomes a separate read write database.")
 
 
+# problems that stopped a real upgrade of this database, looked for container by container (the CDB views do not
+# show the PDBs in upgrade mode)
+_PER_CONTAINER = r"""
+containers() { printf 'set pages 0 feedback off heading off\nselect name from v$containers order by con_id;\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" | sed 's/[[:space:]]*$//' | grep -E '^[A-Za-z0-9_$#]+$'; }
+inc() {  # $1 = container, $2 = query giving one value
+  sqv "alter session set container=$1;
+$2"
+}
+BAD_SYN="from dba_objects where owner='PUBLIC' and object_type='SYNONYM' and status='INVALID' and object_name like 'ORA\\_SI\\_%' escape '\\' and not exists (select 1 from dba_users where username='ORDSYS')"
+"""
+
 # used before a run from the beginning: the database must be in upgrade mode from the 19c home
-_RESTART_UPGRADE_MODE = r"""
-[ "$(sqv 'select status from v$instance;')" != OPEN ] || die "the database is open normally, not in upgrade mode: nothing was changed. Untick 'from the beginning'."
+_RESTART_UPGRADE_MODE = _PER_CONTAINER + r"""
+# AutoUpgrade can leave the database open normally after a failed run, so "open" alone does not mean "upgraded"
+if [ "$(sqv 'select status from v$instance;')" = OPEN ]; then
+  [ -f "$AU_DIR/upgrade_mode" ] || die "the database is open normally, not in upgrade mode, and no unfinished run is recorded: nothing was changed"
+  todo=0
+  for c in $(containers); do
+    [ "$(inc "$c" "select count(*) from dba_registry where comp_id='CATPROC' and status='VALID' and version like '19.%';")" = 1 ] || todo=1
+  done
+  [ "$todo" = 1 ] || { rm -f "$AU_DIR/upgrade_mode"; die "every container is already upgraded and valid: nothing was changed. Go on with Validate."; }
+  say "the database is open normally but the upgrade is not finished"
+fi
 pgrep -a java | grep -i autoupgrade && die "AutoUpgrade is still running: nothing was changed"
 pgrep -af '[c]atctl\.pl' && die "catctl is still running: nothing was changed"
 pf="$AU_DIR/logs/$SID/temp/during_upgrade_pfile_$SID.ora"
@@ -447,17 +467,6 @@ grep "^$SID:" /etc/oratab || say "no oratab line for $SID"
 ls -l "$ORACLE_HOME/dbs" "$ORACLE_HOME/network/admin" || true
 """
 
-
-# problems that stopped a real upgrade of this database, looked for container by container (the CDB views do not
-# show the PDBs in upgrade mode)
-_PER_CONTAINER = r"""
-containers() { printf 'set pages 0 feedback off heading off\nselect name from v$containers order by con_id;\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" | sed 's/[[:space:]]*$//' | grep -E '^[A-Za-z0-9_$#]+$'; }
-inc() {  # $1 = container, $2 = query giving one value
-  sqv "alter session set container=$1;
-$2"
-}
-BAD_SYN="from dba_objects where owner='PUBLIC' and object_type='SYNONYM' and status='INVALID' and object_name like 'ORA\\_SI\\_%' escape '\\' and not exists (select 1 from dba_users where username='ORDSYS')"
-"""
 
 _CHECK_BLOCKERS = _PER_CONTAINER + r"""
 bad=0
