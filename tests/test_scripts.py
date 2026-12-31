@@ -184,7 +184,7 @@ d = state / "fo"; d.mkdir(); d.chmod(0o777)
 def fo_reset(primary_reachable=True):
     for n, v in (("role", "PHYSICAL STANDBY"), ("broker", "TRUE"), ("lac", "DG_CONFIG=(a,b)"), ("dest", "log_archive_dest_2"),
                  ("member", "1"), ("sql", ""), ("dg", ""), ("srv", ""), ("reach", "1" if primary_reachable else "0"), ("pri", ""), ("sqlreach", "1" if primary_reachable else "0"),
-                 ("pdest", 'log_archive_dest_2|service="x" db_unique_name="%s" valid_for=(all_roles)' % proj.db_unique_name), ("back", "0"), ("who", "prim|PRIMARY"), ("fsfo", "DISABLED")):
+                 ("pdest", 'log_archive_dest_2|service="x" db_unique_name="%s" valid_for=(all_roles)' % proj.db_unique_name), ("back", "0"), ("who", "prim|PRIMARY"), ("fsfo", "DISABLED"), ("rmfail", "0"), ("pcfg", "nosend, dg_config=(prim,%s,%sx,other)" % (proj.db_unique_name, proj.db_unique_name))):
         (d / n).write_text(v); (d / n).chmod(0o666)
 
 
@@ -194,6 +194,8 @@ case "$in" in *"as sysdba"*)
   [ "$(cat $d/sqlreach)" = 1 ] || { echo "ORA-12541: TNS:no listener"; exit 1; }
   case "$in" in
    *database_role*) cat $d/who ;;
+   *"set log_archive_config="*) printf '%%s\n' "$in" | grep "set log_archive_config" > $d/pcfg ;;
+   *log_archive_config*) cat $d/pcfg ;;
    *fs_failover_status*) cat $d/fsfo ;;
    *"set log_archive_dest_2="*) [ "$(cat $d/back)" = 1 ] || : > $d/pdest ;;
    *regexp_like*) cat $d/pdest ;;
@@ -218,7 +220,7 @@ stub(old / "bin/dgmgrl", r"""d=%s
 if [ $# -ge 3 ]; then echo "  DGConnectIdentifier = 'primtns'"; exit 0; fi
 in=$(cat); echo "$in" | sed 's/^connect sys\/.*@/connect @/' >> $d/dg
 [ "$(cat $d/reach)" = 1 ] || { echo "ORA-12541: no listener"; exit 1; }
-case "$in" in *"remove database"*) echo 0 > $d/member; echo Removed; exit 0 ;; esac
+case "$in" in *"remove database"*) [ "$(cat $d/rmfail)" = 1 ] && { echo "ORA-16627: refused"; exit 1; }; echo 0 > $d/member; echo Removed; exit 0 ;; esac
 echo "Configuration - cfg"; echo "  prim - Primary database"
 [ "$(cat $d/member)" = 1 ] && echo "    %s - Physical standby database"
 true
@@ -245,7 +247,13 @@ check("wrong database behind the alias is not touched", role == "PHYSICAL STANDB
 out, role, pri = by_sql(pdest='log_archive_dest_2|service="x" async')
 check("destination without DB_UNIQUE_NAME is left for the user", role == "PHYSICAL STANDBY" and "alter" not in pri, out[-900:])
 out, role, pri = by_sql(pdest='log_archive_dest_3|service="y" db_unique_name="%sx"' % proj.db_unique_name)
-check("a similar database name is not touched", "alter" not in pri, pri)
+check("a similar database name is not touched", "set log_archive_dest" not in pri and "%sx" % proj.db_unique_name in pri.split("set log_archive_config=")[-1], pri)
+out, role, pri = by_sql(reach="1", rmfail="1")
+check("remove database error falls back to sqlplus", role == "PRIMARY" and "ORA-16627" in out and "set log_archive_dest_2=''" in pri, out[-1500:])
+want = "set log_archive_config='nosend, dg_config=(prim,%sx,other)'" % proj.db_unique_name
+check("only this standby leaves log_archive_config", want in pri, pri)
+out, role, pri = by_sql(pcfg="dg_config=(x,%s)" % proj.db_unique_name)
+check("unexpected log_archive_config is not changed", role == "PHYSICAL STANDBY" and "set log_archive_config=" not in pri, out[-900:])
 check("primary broker is left running unless chosen", "dg_broker_start" not in by_sql()[2])
 stopper = replace(fo, opt_stop_pri_broker=True)
 out, role, pri = by_sql(stopper)

@@ -1,8 +1,7 @@
 Download `OracleUpgradeBuilder.exe` and run it. One file, nothing else to install.
 
-New option on the Method page (fail over mode, off by default): if `dgmgrl` fails, stop the broker on the primary
-(`dg_broker_start=false`) before the destination is changed with `sqlplus`, so the broker cannot restore it. Refused
-while fast-start failover is not disabled. The broker is not started again by the program: start it, then run
-`remove database '<standby>';` at once.
+Fail over mode: `remove database '<standby>';` is always tried first. On any error the program removes the standby by
+hand with `sqlplus` on the primary: redo destination and its `log_archive_config` entry. The broker configuration file
+cannot be edited with `sqlplus`; run `remove database` again when `dgmgrl` works.
 
 The fail over path has not been run against a real Oracle server.

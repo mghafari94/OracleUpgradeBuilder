@@ -208,6 +208,23 @@ select name||'|'||value from v\$parameter where regexp_like(name,'^log_archive_d
 SQL
 }
 names_me() { grep -iE "db_unique_name *= *\"?$DBU(\"|[ ,)]|\$)"; }
+drop_from_dg_config() {
+  cur=$(psq <<'SQL'
+select value from v$parameter where name='log_archive_config';
+SQL
+) || die "cannot read log_archive_config of the primary; not activating"
+  cur=$(printf '%s\n' "$cur" | grep -i 'dg_config' | head -1)
+  list=$(printf '%s' "$cur" | grep -ioE 'dg_config *= *\([^)]*\)' | sed 's/.*(//; s/).*//' | tr ',' '\n' | tr -d ' "' | grep -v '^$')
+  printf '%s\n' "$list" | grep -qixF "$DBU" || return 0
+  rest=$(printf '%s\n' "$list" | grep -vixF "$DBU")
+  printf '%s\n' "$rest" | grep -qixF "$pdb" || die "unexpected log_archive_config on the primary: $cur; not changed"
+  new=$(printf '%s' "$cur" | sed "s/[Dd][Gg]_[Cc][Oo][Nn][Ff][Ii][Gg] *= *([^)]*)/dg_config=($(printf '%s\n' "$rest" | paste -sd, -))/")
+  say "on the primary: log_archive_config was $cur"
+  say "on the primary: log_archive_config becomes $new"
+  psq <<SQL || die "cannot change log_archive_config on the primary; check it by hand"
+alter system set log_archive_config='$new' scope=both sid='*';
+SQL
+}
 primary_by_sql() {
   who=$(psq <<'SQL'
 select db_unique_name||'|'||database_role from v$database;
@@ -220,8 +237,7 @@ SQL
   if [ -z "$mine" ]; then
     printf '%s\n' "$all" | grep -i 'service *=' | grep -qivE 'db_unique_name *=' && die "a destination on the primary has no DB_UNIQUE_NAME: check by hand which one is $DBU; nothing was changed"
     say "no destination on the primary names $DBU"
-    return 0
-  fi
+  else
 @@STOP@@  for d in $mine; do
     n=${d##*_}
     say "on the primary: deferring and clearing $d"
@@ -230,6 +246,8 @@ alter system set log_archive_dest_state_$n=defer scope=both sid='*';
 alter system set log_archive_dest_$n='' scope=both sid='*';
 SQL
   done
+  fi
+  drop_from_dg_config
   say "waiting @@WAIT@@ seconds to see that the destination stays empty"
   sleep @@WAIT@@
   all=$(pri_dests) || die "cannot check the primary again; not activating"
@@ -259,8 +277,8 @@ create restore point BEFORE_FAILOVER_OUB guarantee flashback database;
 SQL
 """ if p.opt_failover_grp else ""
     add("s10_failover", "Fail over: make this standby an independent database", "Upgrade",
-        "Removes this standby from the broker configuration on the primary (if dgmgrl cannot be used, it stops the "
-        "redo destination by sqlplus on the primary), clears every redo destination of this server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
+        "Removes this standby from the broker configuration on the primary (if remove database fails, it removes the "
+        "redo destination and the log_archive_config entry by sqlplus on the primary), clears every redo destination of this server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
         "before. There is no way back without a restore point: the standby has to be built again. The broker FAILOVER "
         "command is not used, because it would change the roles of the production configuration.",
         _ora(_dgmgrl(_PRIMARY_SQL.replace("@@STOP@@", _STOP_PRI_BROKER if p.opt_stop_pri_broker else "").replace("@@WAIT@@", str(BROKER_WAIT)) + r"""
@@ -277,16 +295,12 @@ else
   [ -n "$pci" ] || pci=$(sqv "select value from v\$parameter where name='fal_server';" | cut -d, -f1)
   [ -n "$pci" ] || die "no connect identifier for the primary $pdb (broker and fal_server give none)"
   CONNECT_ID=$pci
+  dg "remove database '$DBU';"
   out=$(dg "show configuration;"); printf '%s\n' "$out"
-  if printf '%s' "$out" | grep -q "Configuration - "; then
-    if printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]"; then
-      dg "remove database '$DBU';"
-      out=$(dg "show configuration;"); printf '%s\n' "$out"
-      printf '%s' "$out" | grep -q "Configuration - " || die "cannot confirm the removal"
-      printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]" && die "the primary still lists $DBU"
-    fi
+  if printf '%s' "$out" | grep -q "Configuration - " && ! printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]"; then
+    say "$DBU is not in the broker configuration of $pdb"
   else
-    say "WARN  dgmgrl cannot use the broker on $pci: stopping redo shipping with sqlplus on the primary"
+    say "WARN  remove database did not work (read the output above): removing by hand with sqlplus on the primary"
     primary_by_sql
   fi
   sq <<'SQL' || die "cannot switch the broker off"

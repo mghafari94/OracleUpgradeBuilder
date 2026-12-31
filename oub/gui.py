@@ -387,7 +387,7 @@ class MainWindow(QMainWindow):
         v.addWidget(self.standby_mode)
         self.fo_grp = QCheckBox("Restore point before the failover (uses FRA space)")
         v.addWidget(self.fo_grp)
-        self.fo_broker = QCheckBox("If dgmgrl fails: stop the broker on the primary before the sqlplus change")
+        self.fo_broker = QCheckBox("If remove database fails: stop the broker on the primary before the sqlplus change")
         v.addWidget(self.fo_broker)
         v.addWidget(QLabel("Upgrade tool:"))
         v.addWidget(self.method)
