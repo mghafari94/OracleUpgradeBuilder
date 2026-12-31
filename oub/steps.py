@@ -448,6 +448,75 @@ ls -l "$ORACLE_HOME/dbs" "$ORACLE_HOME/network/admin" || true
 """
 
 
+# problems that stopped a real upgrade of this database, looked for container by container (the CDB views do not
+# show the PDBs in upgrade mode)
+_PER_CONTAINER = r"""
+containers() { printf 'set pages 0 feedback off heading off\nselect name from v$containers order by con_id;\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" | sed 's/[[:space:]]*$//' | grep -E '^[A-Za-z0-9_$#]+$'; }
+inc() {  # $1 = container, $2 = query giving one value
+  sqv "alter session set container=$1;
+$2"
+}
+BAD_SYN="from dba_objects where owner='PUBLIC' and object_type='SYNONYM' and status='INVALID' and object_name like 'ORA\\_SI\\_%' escape '\\' and not exists (select 1 from dba_users where username='ORDSYS')"
+"""
+
+_CHECK_BLOCKERS = _PER_CONTAINER + r"""
+bad=0
+list=$(containers) || list=""
+[ -n "$list" ] || die "cannot list the containers: is the database open?"
+for c in $list; do
+  say "===== $c ====="
+  n=$(inc "$c" "select count(*) from dba_tab_columns where owner in ('SYS','XDB') and regexp_like(column_name,'[[:cntrl:]]');")
+  case "$n" in
+    0) say "PASS  no broken column names in SYS and XDB" ;;
+    *[!0-9]*|"") say "FAIL  cannot check (is $c open?): $n"; bad=1 ;;
+    *) say "FAIL  $n column(s) of SYS or XDB have control characters in their name (the upgrade stopped on this with ORA-00904). Recreate the view before the upgrade:"; bad=1
+       sq <<SQL || true
+alter session set container=$c;
+select owner, table_name, column_id, dump(column_name) from dba_tab_columns where owner in ('SYS','XDB') and regexp_like(column_name,'[[:cntrl:]]');
+SQL
+  esac
+  n=$(inc "$c" "select count(*) from dba_priv_captures where enabled='Y' and name<>'ORA\$DEPENDENCY';")
+  case "$n" in
+    0) say "PASS  no privilege capture is running" ;;
+    *[!0-9]*|"") say "WARN  cannot read dba_priv_captures: $n" ;;
+    *) say "FAIL  $n privilege capture(s) enabled (a large one made the pre-upgrade fixups hang):"; bad=1
+       sq <<SQL || true
+alter session set container=$c;
+col name for a30
+select name, type, enabled from dba_priv_captures;
+SQL
+       say "      disable with dbms_privilege_capture.disable_capture('name'); drop_capture removes its captured data." ;;
+  esac
+  n=$(inc "$c" "select count(*) $BAD_SYN;")
+  case "$n" in
+    0) say "PASS  no broken Multimedia synonym" ;;
+    *[!0-9]*|"") say "WARN  cannot check the synonyms: $n" ;;
+    *) say "FAIL  $n ORA_SI_ public synonym(s) without Multimedia (ORA-65047 at the end of the upgrade): run the next step, which drops them"; bad=1 ;;
+  esac
+done
+[ "$bad" = 0 ] || die "fix the FAIL lines above"
+say "none of the known problems found"
+"""
+
+_FIX_SYNONYMS = _PER_CONTAINER + r"""
+list=$(containers) || list=""
+[ -n "$list" ] || die "cannot list the containers: is the database open?"
+for c in $list; do
+  [ "$c" = 'CDB$ROOT' ] && continue
+  names=$({ printf 'set pages 0 feedback off heading off\nalter session set container=%s;\nselect object_name %s;\nexit\n' "$c" "$BAD_SYN"; } | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" | sed 's/[[:space:]]*$//' | grep -E '^ORA_SI_[A-Z0-9_]+$')
+  if [ -z "$names" ]; then say "$c: nothing to drop"; continue; fi
+  for n in $names; do
+    say "$c: dropping public synonym $n (its object does not exist)"
+    sq <<SQL || die "cannot drop $n in $c"
+alter session set container=$c;
+alter session set "_oracle_script"=true;
+drop public synonym $n;
+SQL
+  done
+done
+"""
+
+
 def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
     add("s11_au_analyze", "AutoUpgrade: analyze", "Upgrade",
         "Checks the database and writes a report. Fix every ERROR before deploy. If it reports JOB_QUEUE_PROCESSES, "
@@ -464,6 +533,15 @@ if [ -n "$log" ] && grep -qE '\[Status\][[:space:]]+FAILURE' "$log"; then
   die "analyze found errors that AutoUpgrade cannot fix: see 'manual intervention needed' above, fix them and run this step again"
 fi
 """).replace("@@R@@", _ready(p)), repeatable=True)
+
+    add("s11_blockers", "Check for known upgrade blockers (read only)", "Upgrade",
+        "Looks in every container for the problems that stopped a real upgrade: broken column names in SYS/XDB views, running "
+        "privilege captures and Multimedia synonyms left without Multimedia. Run it before the upgrade.",
+        au_pre + _ora(_CHECK_BLOCKERS), repeatable=True)
+    add("s11_fix_synonyms", "Drop broken Multimedia synonyms", "Upgrade",
+        "Only if the check reports them: drops ORA_SI_ public synonyms that are invalid while Multimedia (ORDSYS) does not "
+        "exist. Nothing else is changed. It can also be run after a failed upgrade, before continuing it.",
+        au_pre + _ora(_FIX_SYNONYMS), repeatable=True, confirm="Invalid ORA_SI_ public synonyms are dropped in the PDBs.")
 
     restart = p.opt_au_restart
     body = r"""
@@ -505,28 +583,38 @@ rc=0; wait "$pid" || rc=$?; show
 grep -qiE 'Jobs failed[[:space:]]*\[[1-9]' "$AU_DIR/deploy_console.log" && { job_errors; die "AutoUpgrade reports a failed job"; }
 grep -qiE 'Jobs finished[[:space:]]*\[1\]' "$AU_DIR/deploy_console.log" || die "AutoUpgrade did not report one finished job; check its logs"
 """
-    body = body.replace("@@MODE@@", "upgrade" if restart else "deploy")
-    body = body.replace("@@PLACE@@", "  place_pfile\n" if restart else "")
+    # from the beginning: always upgrade mode. Otherwise deploy, unless an unfinished run in upgrade mode exists:
+    # then the database is brought back to upgrade mode and that job is continued.
     body = body.replace("@@CLEAR@@", r"""say "removing the checkpoints of the failed run (its logs stay)"
 "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -clear_recovery_data </dev/null || die "cannot clear the AutoUpgrade recovery data" """.rstrip() if restart else "")
-    pre = au_pre
-    if restart:
-        pre += r"""
-[ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME, so the upgrade has not started: untick 'from the beginning' on the Method page"
-CUR_HOME=$NEW_HOME
+    body = body.replace("@@PLACE@@", "  place_pfile\n").replace("@@MODE@@", '"$MODE"')
+    pick = r"""
+MODE=@@FIRST@@
+if [ "$MODE" = upgrade ]; then
+@@START@@fi
 """
-        body = _RESTART_UPGRADE_MODE + body + 'rm -f "$AU_DIR/upgrade_mode"\n' + _AFTER_RESTART
-        body = body.replace('touch "$AU_DIR/run_start"', 'touch "$AU_DIR/run_start" "$AU_DIR/upgrade_mode"')
+    if restart:
+        pick = pick.replace("@@FIRST@@", "upgrade")
     else:
-        body = '[ ! -f "$AU_DIR/upgrade_mode" ] || die "the last run was from the beginning and did not finish: tick that option on the Method page; a normal deploy cannot continue it"\n' + body
+        pick = pick.replace("@@FIRST@@", 'deploy; [ ! -f "$AU_DIR/upgrade_mode" ] || MODE=upgrade')
+    body = pick.replace("@@START@@", _RESTART_UPGRADE_MODE) + body.replace(
+        'touch "$AU_DIR/run_start"', 'touch "$AU_DIR/run_start"\n[ "$MODE" != upgrade ] || touch "$AU_DIR/upgrade_mode"'
+    ) + 'if [ "$MODE" = upgrade ]; then rm -f "$AU_DIR/upgrade_mode"\n' + _AFTER_RESTART + "fi\n"
+    pre = au_pre + r"""
+MODE_FILE="$AU_DIR/upgrade_mode"
+if @@WANT@@; then
+  [ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME, so the upgrade has not started: untick 'from the beginning' on the Method page (or remove $MODE_FILE)"
+  CUR_HOME=$NEW_HOME
+fi
+""".replace("@@WANT@@", "true" if restart else '[ -f "$MODE_FILE" ]')
     add("s12_au_deploy", "AutoUpgrade: upgrade to 19c" + (" (from the beginning)" if restart else ""), "Upgrade",
         "Upgrades CDB$ROOT, PDB$SEED and the PDB. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
         ("FROM THE BEGINNING is selected: it restarts the database in upgrade mode from the 19c home, removes the checkpoints of "
          "AutoUpgrade and runs AutoUpgrade in upgrade mode. That mode does not do every post-upgrade task: read the end of the log. "
-         "If this run fails, keep the option ticked: it then starts from the beginning again." if restart else
+         "If this run fails, fix the cause, UNTICK the option and run the step again: it continues the same job." if restart else
          "In snapshot mode it refuses to start without a guaranteed restore point. This takes long; closing the application does "
          "not stop it. On failure read the AutoUpgrade logs on the Logs page, fix the cause and run the step again: AutoUpgrade resumes. "
-         "If it keeps failing after a resume, tick 'from the beginning' on the Method page."),
+         "An unfinished run in upgrade mode is continued in upgrade mode. If it keeps failing, tick 'from the beginning' on the Method page."),
         pre + _ora(body), confirm="This database will be upgraded to 19c." if not restart else
         "The database is restarted in upgrade mode and the whole upgrade runs again from the beginning.")
 

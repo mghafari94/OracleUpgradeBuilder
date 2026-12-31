@@ -821,7 +821,7 @@ def self_check(out: str) -> int:
         import paramiko  # noqa: F401
         win = MainWindow()
         steps = plan_mod.plan(plan_mod.Project(address="x", ntp_server="ntp"))
-        assert len(steps) == 19 and steps[0].id == "s00_detect"
+        assert len(steps) == 21 and steps[0].id == "s00_detect"
         assert win.windowTitle().endswith(__version__)
         text, rc = "OK %s, %d steps" % (__version__, len(steps)), 0
     except Exception:  # noqa: BLE001
