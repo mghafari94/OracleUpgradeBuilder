@@ -1,4 +1,4 @@
-Download `OracleUpgradeBuilder.exe` and run it. One file, nothing else to install.
+Download the `.exe` file and run it. One file, nothing else to install.
 
 - Clock step: works without an NTP server. Set the time by hand; the step writes it to the hardware clock and restarts
   nothing.

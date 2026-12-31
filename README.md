@@ -5,8 +5,8 @@ Windows application for a **test** upgrade of Oracle 12.2 (CDB) to 19c on a Data
 
 ## Download
 
-Take `OracleUpgradeBuilder.exe` from the latest release. It is a single file: no Python, no library and no other file
-is needed on the PC. `SHA256SUMS.txt` in the release holds its checksum.
+Take `OracleUpgradeBuilder_vX.Y.Z.exe` from the latest release. It is a single file: no Python, no library and no other file
+is needed on the PC. `SHA256SUMS_vX.Y.Z.txt` in the release holds its checksum.
 
 ## Status: read first
 
