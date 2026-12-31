@@ -293,6 +293,23 @@ check("patch zips accepted", steps.wrong_files({"gi_ru_zip": "C:\\x\\p40121665_1
 clock = next(s for s in steps.plan(steps.Project(address="x")) if s.id == "s05_clock")
 check("clock step without NTP only writes the hardware clock", clock.script.index("run hwclock --systohc") < clock.script.index("stop has"))
 
+# combo patch layout
+import subprocess
+combo = tmp / "combo"
+def patch(rel, text):
+    d = combo / rel / "etc/config"; d.mkdir(parents=True)
+    (d / "inventory.xml").write_text("<patch_description>%s : 19.33</patch_description>\n" % text)
+patch("40121665/111", "OJVM RELEASE UPDATE")
+for rel, text in (("222", "Database Release Update"), ("333", "OCW RELEASE UPDATE"), ("444", "ACFS RELEASE UPDATE")):
+    patch("40121665/999/" + rel, text)
+def sh(code):
+    return subprocess.run(["bash", "-c", "set -u -o pipefail\n" + steps.PATCH_FUNCS + code], capture_output=True, text=True).stdout.strip()
+check("GI RU found inside the combo", sh("gi_ru_dir %s" % combo) == str(combo / "40121665/999"), sh("gi_ru_dir %s" % combo))
+for want, rel in (("Database Release Update", "999/222"), ("OCW Release Update", "999/333"), ("OJVM Release Update", "111")):
+    got = sh("one_patch %s '%s'" % (combo, want))
+    check("combo part: " + want, got == str(combo / "40121665" / rel), got)
+check("no GI RU in an image", sh("gi_ru_dir %s || echo none" % (combo / "40121665/111")) == "none")
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

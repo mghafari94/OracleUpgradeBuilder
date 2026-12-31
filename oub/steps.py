@@ -136,6 +136,30 @@ class Step:
 
 
 # ------------------------------------------------------------------ common shell
+# A combo patch holds <combo>/<OJVM RU> and <combo>/<GI RU>/<DB RU, OCW RU, ...>: find the parts in the unzipped tree.
+PATCH_FUNCS = r"""
+gi_ru_dir() { local d n
+  for d in "$1"/*/ "$1"/*/*/; do
+    d=${d%/}; [[ ${d##*/} =~ ^[0-9]+$ ]] || continue
+    n=$(find "$d" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | wc -l)
+    [ "$n" -ge 3 ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+patch_dirs() { local f hit="" any=""
+  while IFS= read -r f; do
+    grep -qiE "<patch_description>[^<]*$2" "$f" && hit+="${f%/etc/config/inventory.xml}"$'\n'
+    grep -qiE "$2" "$f" && any+="${f%/etc/config/inventory.xml}"$'\n'
+  done < <(find "$1" -path '*/etc/config/inventory.xml' | sort)
+  printf '%s' "${hit:-$any}"
+}
+one_patch() { local r; r=$(patch_dirs "$1" "$2")
+  [ -n "$r" ] && [ "$(printf '%s\n' "$r" | wc -l)" = 1 ] || return 1
+  printf '%s\n' "$r"
+}
+"""
+
+
 def _head(p: Project) -> str:
     names = ("hostname", "primary_hostname", "sid", "db_unique_name", "connect_id", "old_home", "new_home",
              "grid_home", "stage_dir", "au_dir", "ntp_server", "name")
@@ -514,7 +538,7 @@ out=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show configuration" 2>&1); printf '%s
 # other standbys may have warnings: what matters here is this standby and the primary
 cfg_st=$(printf '%s\n' "$out" | grep -A1 'Configuration Status' | grep -oE 'SUCCESS|WARNING|ERROR|DISABLED' | head -1)
 [ "$cfg_st" = SUCCESS ] && check ok "broker configuration SUCCESS" || say "WARN  broker configuration is ${cfg_st:-unknown}: check the other members before you go on"
-dbstatus() { "$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$1'" 2>&1 | tee /dev/stderr | grep -A1 'Database Status' | grep -oE 'SUCCESS|WARNING|ERROR|DISABLED' | head -1; }
+dbstatus() { local o; o=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$1'" 2>&1); printf '%s\n' "$o" >&2; printf '%s\n' "$o" | grep -A1 'Database Status' | grep -oE 'SUCCESS|WARNING|ERROR|DISABLED' | head -1; }
 s=$(dbstatus "$DBU"); [ "$s" = SUCCESS ] && check ok "this standby is SUCCESS in the broker" || check no "this standby is ${s:-unknown} in the broker"
 pdb=$(sqv "select db_unique_name from v\$dataguard_config where dest_role='PRIMARY DATABASE';")
 s=$(dbstatus "$pdb"); case "$s" in SUCCESS) check ok "primary $pdb is SUCCESS in the broker" ;; WARNING) say "WARN  primary $pdb has warnings, read them above" ;; *) check no "primary $pdb is ${s:-unknown} in the broker" ;; esac
@@ -584,24 +608,25 @@ sleep 60
     add("s06_gi_prepare", "Grid patch: new OPatch and conflict analysis", "Software",
         "Unpacks the Grid RU, replaces OPatch in the Grid home (old one is kept) and runs opatchauto -analyze. "
         "Nothing is patched yet. On failure read the opatchauto log named in the output.",
-        r"""
+        PATCH_FUNCS + r"""
 GRU="$STAGE_DIR/gi_ru_zip"; OPZ="$STAGE_DIR/opatch_zip"
 ls "$GRU"/*.zip >/dev/null 2>&1 || die "Grid RU zip is not uploaded"
-unzip -Z1 "$(ls "$GRU"/*.zip | head -1)" | grep -qE '^[0-9]+/' || die "this is not a Grid Release Update zip (no patch folder inside). Choose the patch zip on the Files page and copy it again. Nothing was changed."
 rm -rf "$STAGE_DIR/gi_ru"; mkdir -p "$STAGE_DIR/gi_ru"; chown "$GRID_USER" "$STAGE_DIR/gi_ru"
 run runuser -u "$GRID_USER" -- unzip -q -o "$(ls "$GRU"/*.zip | head -1)" -d "$STAGE_DIR/gi_ru"
+P=$(gi_ru_dir "$STAGE_DIR/gi_ru") || die "no Grid Release Update inside this zip; OPatch was not changed"
+say "Grid Release Update: $P"
 if [ ! -d "$GRID_HOME/OPatch.before_oub" ]; then run mv "$GRID_HOME/OPatch" "$GRID_HOME/OPatch.before_oub"; else rm -rf "$GRID_HOME/OPatch"; fi
 run unzip -q -o "$(ls "$OPZ"/*.zip | head -1)" -d "$GRID_HOME"
 run chown -R "$GRID_USER:$(stat -c %G "$GRID_HOME/bin")" "$GRID_HOME/OPatch"
-P=$(find "$STAGE_DIR/gi_ru" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | head -1); [ -n "$P" ] || die "no patch folder inside the Grid RU zip"
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME" -analyze
 """)
 
     add("s07_gi_apply", "Grid patch: apply the Release Update", "Software",
         "opatchauto stops Grid and the database, patches the Grid home and starts them again. Takes a long time. "
         "If it fails, read cfgtoollogs/opatchauto in the Grid home; 'opatchauto resume' continues after a fix.",
-        r"""
-P=$(find "$STAGE_DIR/gi_ru" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | head -1); [ -n "$P" ] || die "run the Grid prepare step first"
+        PATCH_FUNCS + r"""
+P=$(gi_ru_dir "$STAGE_DIR/gi_ru") || die "run the Grid prepare step first"
+say "Grid Release Update: $P"
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME"
 run runuser -u "$GRID_USER" -- "$GRID_HOME/OPatch/opatch" lspatches -oh "$GRID_HOME"
 run "$GRID_HOME/bin/crsctl" stat res -t
@@ -611,7 +636,7 @@ run "$GRID_HOME/bin/crsctl" stat res -t
         "Software only, in a new home. No database is touched. The OS groups are copied from the 12.2 home. "
         "If prerequisites fail, read the installActions log; missing packages come from oracle-database-preinstall-19c, "
         "which also changes kernel settings, so compare sysctl and limits before installing it.",
-        r"""
+        PATCH_FUNCS + r"""
 [ -x "$NEW_HOME/bin/oracle" ] && grep -q "LOC=\"$NEW_HOME\"" "$(awk -F= '$1=="inventory_loc"{print $2}' /etc/oraInst.loc)/ContentsXML/inventory.xml" && { say "the 19c home is already installed"; runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME"; exit 0; }
 INV=$(awk -F= '$1=="inventory_loc"{print $2}' /etc/oraInst.loc); INVG=$(awk -F= '$1=="inst_group"{print $2}' /etc/oraInst.loc)
 grp() { sed -n "s/^#define SS_$1_GRP \"\\(.*\\)\".*/\\1/p" "$OLD_HOME/rdbms/lib/config.c"; }
@@ -627,7 +652,15 @@ else run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_zip/*.zip |
 run rm -rf "$NEW_HOME/OPatch"
 run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/opatch_zip/*.zip | head -1)" -d "$NEW_HOME"
 run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_ru_zip/*.zip | head -1)" -d "$STAGE_DIR/db_ru"
-RU=$(find "$STAGE_DIR/db_ru" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | head -1); [ -n "$RU" ] || die "no patch folder inside the database RU zip"
+if ! RU=$(one_patch "$STAGE_DIR/db_ru" 'Database Release Update'); then
+  find "$STAGE_DIR/db_ru" -path '*/etc/config/inventory.xml' -exec grep -HiE 'patch_description|Release Update' {} + | head -20
+  die "cannot pick the Database Release Update inside this zip; nothing was installed"
+fi
+ONEOFFS=""
+for want in 'OCW Release Update' 'OJVM Release Update'; do
+  if x=$(one_patch "$STAGE_DIR/db_ru" "$want"); then ONEOFFS+="${ONEOFFS:+,}$x"; else say "not in this zip (or not unique): $want"; fi
+done
+say "Database Release Update: $RU"; say "also applied: ${ONEOFFS:-nothing}"
 RSP="$STAGE_DIR/db_install.rsp"
 cat > "$RSP" <<RSPEOF
 oracle.install.responseFileVersion=/oracle/install/rspfmt_dbinstall_response_schema_v19.0.0
@@ -646,7 +679,7 @@ oracle.install.db.OSRACDBA_GROUP=${RAC:-$DBA}
 RSPEOF
 chown "$ORA_USER" "$RSP"; cat "$RSP"
 rc=0
-cd /tmp; runuser -u "$ORA_USER" -- env CV_ASSUME_DISTID=OEL7.6 "$NEW_HOME/runInstaller" -silent -waitforcompletion -responseFile "$RSP" -applyRU "$RU" || rc=$?
+cd /tmp; runuser -u "$ORA_USER" -- env CV_ASSUME_DISTID=OEL7.6 "$NEW_HOME/runInstaller" -silent -waitforcompletion -responseFile "$RSP" -applyRU "$RU" ${ONEOFFS:+-applyOneOffs "$ONEOFFS"} || rc=$?
 [ "$rc" = 0 ] || [ "$rc" = 6 ] || die "runInstaller ended with code $rc"
 run "$NEW_HOME/root.sh"
 run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME"
