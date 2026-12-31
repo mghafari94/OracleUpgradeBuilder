@@ -174,6 +174,7 @@ run(proj, "s02_gate"); out = "\n".join(log)
 check("an error on this standby fails", "FAIL  this standby is ERROR" in out, out[-900:])
 
 # fail over: detach, then activate
+steps.BROKER_WAIT = 0
 fo = replace(proj, standby_mode="failover")
 ids = [s.id for s in steps.plan(fo)]
 check("fail over plan", "s10_failover" in ids and "s10_snapshot" not in ids and not [i for i in ids if i.startswith(("s16", "s17", "s18"))], ids)
@@ -182,11 +183,23 @@ d = state / "fo"; d.mkdir(); d.chmod(0o777)
 
 def fo_reset(primary_reachable=True):
     for n, v in (("role", "PHYSICAL STANDBY"), ("broker", "TRUE"), ("lac", "DG_CONFIG=(a,b)"), ("dest", "log_archive_dest_2"),
-                 ("member", "1"), ("sql", ""), ("dg", ""), ("srv", ""), ("reach", "1" if primary_reachable else "0")):
+                 ("member", "1"), ("sql", ""), ("dg", ""), ("srv", ""), ("reach", "1" if primary_reachable else "0"), ("pri", ""), ("sqlreach", "1" if primary_reachable else "0"),
+                 ("pdest", 'log_archive_dest_2|service="x" db_unique_name="%s" valid_for=(all_roles)' % proj.db_unique_name), ("back", "0"), ("who", "prim|PRIMARY")):
         (d / n).write_text(v); (d / n).chmod(0o666)
 
 
-stub(old / "bin/sqlplus", r"""in=$(cat); d=%s; printf '%%s\n' "$in" >> $d/sql
+stub(old / "bin/sqlplus", r"""in=$(cat); d=%s
+case "$in" in *"as sysdba"*)
+  printf '%%s\n' "$in" | sed 's/^connect sys\/.*@/connect @/' >> $d/pri
+  [ "$(cat $d/sqlreach)" = 1 ] || { echo "ORA-12541: TNS:no listener"; exit 1; }
+  case "$in" in
+   *database_role*) cat $d/who ;;
+   *"set log_archive_dest_2="*) [ "$(cat $d/back)" = 1 ] || : > $d/pdest ;;
+   *regexp_like*) cat $d/pdest ;;
+  esac
+  exit 0 ;;
+esac
+printf '%%s\n' "$in" >> $d/sql
 case "$in" in
  *"activate physical standby"*) echo PRIMARY > $d/role ;;
  *"dg_broker_start=false"*) echo FALSE > $d/broker ;;
@@ -212,7 +225,26 @@ true
 stub(old / "bin/srvctl", 'echo "$*" >> %s/srv\n' % d)
 fo_reset(False)
 err = run(fo, "s10_failover")
-check("fail over stops when the primary broker cannot be reached", "cannot reach the broker" in "\n".join(log) and (d / "role").read_text().strip() == "PHYSICAL STANDBY" and "alter" not in (d / "sql").read_text(), "\n".join(log[-10:]))
+check("fail over stops when the primary cannot be reached at all", "cannot connect to the primary either" in "\n".join(log) and (d / "role").read_text().strip() == "PHYSICAL STANDBY" and "alter" not in (d / "sql").read_text(), "\n".join(log[-10:]))
+def by_sql(**files):
+    fo_reset(False); (d / "sqlreach").write_text("1")
+    for n, v in files.items():
+        (d / n).write_text(v)
+    err = run(fo, "s10_failover")
+    return "\n".join(log), (d / "role").read_text().strip(), (d / "pri").read_text()
+
+
+out, role, pri = by_sql()
+check("without dgmgrl the destination is stopped by sqlplus", role == "PRIMARY" and "log_archive_dest_state_2=defer" in pri and "set log_archive_dest_2=''" in pri, out[-1500:])
+check("manual way reminds about the broker configuration", "still listed in the broker configuration" in out)
+out, role, pri = by_sql(back="1")
+check("destination put back by the broker stops the fail over", role == "PHYSICAL STANDBY" and "destination is back" in out, out[-900:])
+out, role, pri = by_sql(who="other|PRIMARY")
+check("wrong database behind the alias is not touched", role == "PHYSICAL STANDBY" and "alter" not in pri, out[-900:])
+out, role, pri = by_sql(pdest='log_archive_dest_2|service="x" async')
+check("destination without DB_UNIQUE_NAME is left for the user", role == "PHYSICAL STANDBY" and "alter" not in pri, out[-900:])
+out, role, pri = by_sql(pdest='log_archive_dest_3|service="y" db_unique_name="%sx"' % proj.db_unique_name)
+check("a similar database name is not touched", "alter" not in pri, pri)
 fo_reset()
 err = run(fo, "s10_failover")
 sql, dg = (d / "sql").read_text(), (d / "dg").read_text()

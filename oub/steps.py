@@ -197,6 +197,47 @@ def _need_grp(p: Project) -> str:
             '|| die "no guaranteed restore point: refusing to upgrade"')
 
 
+BROKER_WAIT = 60   # seconds to see whether the broker puts a destination back
+
+# Stop redo shipping to this standby by SQL on the primary. The password goes through stdin only.
+_PRIMARY_SQL = r"""
+psq() { { printf 'whenever sqlerror exit failure\nset pages 0 lines 4000 feedback off heading off define off\nconnect sys/"%s"@%s as sysdba\n' "$OUB_SYS_PW" "$CONNECT_ID"; cat; printf 'exit\n'; } | "$ORACLE_HOME/bin/sqlplus" -L -s /nolog; }
+pri_dests() { psq <<SQL
+select name||'|'||value from v\$parameter where regexp_like(name,'^log_archive_dest_[0-9]+\$') and regexp_like(value,'service *=','i');
+SQL
+}
+names_me() { grep -iE "db_unique_name *= *\"?$DBU(\"|[ ,)]|\$)"; }
+primary_by_sql() {
+  who=$(psq <<'SQL'
+select db_unique_name||'|'||database_role from v$database;
+SQL
+) || die "sqlplus cannot connect to the primary either; nothing was changed. $who"
+  printf '%s' "$who" | grep -qiE "^$pdb\|PRIMARY[[:space:]]*\$" || die "$CONNECT_ID is not the primary $pdb (it answered: $who); nothing was changed"
+  all=$(pri_dests) || die "cannot read the destinations of the primary; nothing was changed"
+  printf '%s\n' "$all"
+  mine=$(printf '%s\n' "$all" | names_me | cut -d'|' -f1)
+  if [ -z "$mine" ]; then
+    printf '%s\n' "$all" | grep -i 'service *=' | grep -qivE 'db_unique_name *=' && die "a destination on the primary has no DB_UNIQUE_NAME: check by hand which one is $DBU; nothing was changed"
+    say "no destination on the primary names $DBU"
+    return 0
+  fi
+  for d in $mine; do
+    n=${d##*_}
+    say "on the primary: deferring and clearing $d"
+    psq <<SQL || die "cannot change $d on the primary; check it by hand"
+alter system set log_archive_dest_state_$n=defer scope=both sid='*';
+alter system set log_archive_dest_$n='' scope=both sid='*';
+SQL
+  done
+  say "waiting @@WAIT@@ seconds to see that the destination stays empty"
+  sleep @@WAIT@@
+  all=$(pri_dests) || die "cannot check the primary again; not activating"
+  printf '%s\n' "$all" | names_me >/dev/null && die "the destination is back (the broker on the primary restored it): run remove database '$DBU' on the primary, then run this step again; not activating"
+  say "WARN  $DBU is still listed in the broker configuration: run remove database '$DBU' on the primary as soon as dgmgrl works"
+}
+"""
+
+
 def _failover_step(p: Project, add) -> None:
     grp = r"""
   sq <<'SQL' || die "cannot create the restore point"
@@ -204,11 +245,11 @@ create restore point BEFORE_FAILOVER_OUB guarantee flashback database;
 SQL
 """ if p.opt_failover_grp else ""
     add("s10_failover", "Fail over: make this standby an independent database", "Upgrade",
-        "Removes this standby from the broker configuration on the primary, clears every redo destination that points "
-        "to another server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
+        "Removes this standby from the broker configuration on the primary (if dgmgrl cannot be used, it stops the "
+        "redo destination by sqlplus on the primary), clears every redo destination of this server, then ACTIVATE PHYSICAL STANDBY DATABASE. The primary and the other standbys go on as "
         "before. There is no way back without a restore point: the standby has to be built again. The broker FAILOVER "
         "command is not used, because it would change the roles of the production configuration.",
-        _ora(_dgmgrl(r"""
+        _ora(_dgmgrl(_PRIMARY_SQL.replace("@@WAIT@@", str(BROKER_WAIT)) + r"""
 r=$(role)
 if [ "$r" = PRIMARY ]; then
   detached || die "this database is PRIMARY but was not detached by this program: check it yourself"
@@ -216,20 +257,23 @@ if [ "$r" = PRIMARY ]; then
 else
   [ "$r" = "PHYSICAL STANDBY" ] || die "role is '$r'"
   [ "$(sqv "select value from v\$parameter where name='open_links';")" = 0 ] || die "run the database link step first"
-  if [ "$(sqv "select value from v\$parameter where name='dg_broker_start';")" = TRUE ]; then
-    pdb=$(sqv "select db_unique_name from v\$dataguard_config where dest_role='PRIMARY DATABASE';")
-    [ -n "$pdb" ] || die "cannot find the primary in v\$dataguard_config"
-    pci=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$pdb' 'DGConnectIdentifier'" 2>&1 | sed -n "s/.*DGConnectIdentifier = '\(.*\)'.*/\1/p")
-    [ -n "$pci" ] || die "cannot read the connect identifier of the primary $pdb"
-    CONNECT_ID=$pci
-    out=$(dg "show configuration;"); printf '%s\n' "$out"
-    printf '%s' "$out" | grep -q "Configuration - " || die "cannot reach the broker on the primary; nothing was changed"
+  pdb=$(sqv "select db_unique_name from v\$dataguard_config where dest_role='PRIMARY DATABASE';")
+  [ -n "$pdb" ] || die "cannot find the primary in v\$dataguard_config"
+  pci=$("$ORACLE_HOME/bin/dgmgrl" -silent / "show database '$pdb' 'DGConnectIdentifier'" 2>&1 | sed -n "s/.*DGConnectIdentifier = '\(.*\)'.*/\1/p")
+  [ -n "$pci" ] || pci=$(sqv "select value from v\$parameter where name='fal_server';" | cut -d, -f1)
+  [ -n "$pci" ] || die "no connect identifier for the primary $pdb (broker and fal_server give none)"
+  CONNECT_ID=$pci
+  out=$(dg "show configuration;"); printf '%s\n' "$out"
+  if printf '%s' "$out" | grep -q "Configuration - "; then
     if printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]"; then
       dg "remove database '$DBU';"
       out=$(dg "show configuration;"); printf '%s\n' "$out"
       printf '%s' "$out" | grep -q "Configuration - " || die "cannot confirm the removal"
       printf '%s' "$out" | grep -qiE "^[[:space:]]*$DBU[[:space:]]+-[[:space:]]" && die "the primary still lists $DBU"
     fi
+  else
+    say "WARN  dgmgrl cannot use the broker on $pci: stopping redo shipping with sqlplus on the primary"
+    primary_by_sql
   fi
   sq <<'SQL' || die "cannot switch the broker off"
 alter system set dg_broker_start=false scope=both;
