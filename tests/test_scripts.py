@@ -655,6 +655,13 @@ for name, text in (("detect", comp.detect_script(proj)), ("remove", comp.remove_
     r = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
     check("%s script has valid syntax" % name, r.returncode == 0, r.stderr)
 
+# the program's own self check, as the build runs it on the exe
+sc = Path(tempfile.mkdtemp()) / "sc.txt"
+r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent.parent / "run.py"), "--self-check", str(sc)],
+                   env=dict(os.environ, QT_QPA_PLATFORM="offscreen", HOME=str(sc.parent)), capture_output=True, text=True,
+                   timeout=120)
+check("the program's self check passes", r.returncode == 0, sc.read_text() if sc.exists() else r.stderr)
+
 
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
