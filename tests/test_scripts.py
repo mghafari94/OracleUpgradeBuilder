@@ -453,14 +453,33 @@ check("oratab points to 19c", tab.read_text().startswith("%s:%s:N" % (sid, new))
 check("tnsnames copied", (new / "network/admin/tnsnames.ora").exists())
 
 
-# Oracle Restart: the oracle user is not allowed to change the registration
-def restart_case(owner_may, setperm_helps):
-    for f in ("moved", "acl", "fsrv", "crs.log"):
+# Oracle Restart: the registration cannot be changed in place, so it is removed and added again
+reg_file = Path("/var/lib/oub/%s/registration.env" % proj.name)
+reg_had = reg_file.read_text() if reg_file.exists() else None
+
+
+def restart_case(remove_works=True, add_works=True, start="12"):
+    for f in ("fsrv", "crs.log", "reg"):
         (state / f).unlink(missing_ok=True)
-    allow = '[ "$(id -un)" = %s ]' % user if setperm_helps else "false"
-    stub(new / "bin/srvctl", 'd=%s\necho "$(id -un) $*" >> $d/fsrv\ncase "$1" in\n config) [ -f $d/moved ] && echo "Oracle home: %s" || { echo PRCD-1229; exit 1; } ;;\n upgrade) if { [ -f $d/acl ] && %s; } || %s; then touch $d/moved; else echo "CRS-0245: no privilege"; exit 1; fi ;;\nesac\n' % (state, new, allow, owner_may))
-    stub(grid / "bin/crsctl", 'd=%s\necho "$*" >> $d/crs.log\ncase "$*" in\n "stat res"*) echo "ACL=owner:nobody:rwx,pgrp:oinstall:r--,other::r--" ;;\n *" -u user:"*) : > $d/acl ;;\n *" -x user:"*) rm -f $d/acl ;;\nesac\n' % state)
-    subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
+    if start:
+        (state / "reg").write_text(start)
+    oh = str(proj.old_home)
+    srv = """d=@D@; me=$(cd "$(dirname "$0")/.." && pwd); echo "$(id -un) $me $*" >> $d/fsrv
+home=""; [ -f $d/reg ] && { [ "$(cat $d/reg)" = 12 ] && home=@OLD@ || home=@NEW@; }
+case "$1 $2" in
+ "config database") [ -n "$home" ] || { echo "PRCD-1120 : not found"; exit 1; }
+    [ "$home" = "$me" ] || { echo PRCD-1229; exit 1; }
+    printf 'Database unique name: cdgraca\nDatabase name: CDBRAC\nOracle home: %s\nSpfile: @OLD@/dbs/spfilecdgraca.ora\nStart options: open\nDatabase role: PRIMARY\nDisk Groups: DATA,FRA\nDatabase instance: cdgraca\n' "$me" ;;
+ "config service") printf 'Service name: app\nPluggable database name: PDB1\n' ;;
+ "upgrade database") echo "CRS-0245: no privilege"; exit 1 ;;
+ "remove database") @REMOVE@ ;;
+ "add database") [ "$me" = @OLD@ ] && echo 12 > $d/reg || { @ADD@; } ;;
+esac
+""".replace("@D@", str(state)).replace("@OLD@", oh).replace("@NEW@", str(new)).replace("@REMOVE@", "rm -f $d/reg" if remove_works else 'echo CRS-0245; exit 1').replace("@ADD@", "echo 19 > $d/reg" if add_works else "echo PRCR-1071; exit 1")
+    stub(new / "bin/srvctl", srv)
+    stub(Path(proj.old_home) / "bin/srvctl", srv)
+    stub(grid / "bin/crsctl", 'd=%s\necho "$*" >> $d/crs.log\ncase "$*" in\n "stat res"*) [ -f $d/reg ] && printf "NAME=ora.cdgraca.db\\nACL=owner:nobody:rwx\\n" ;;\n "delete resource"*) rm -f $d/reg ;;\nesac\ntrue\n' % state)
+    subprocess.run(["chown", "-R", user, str(new), str(state), str(proj.old_home)], check=True)
     return run(proj, "s12_finish")
 
 
@@ -468,14 +487,23 @@ def read(name):
     return (state / name).read_text() if (state / name).exists() else ""
 
 
-err = restart_case('[ "$(id -un)" = nobody ]', False)
-check("the owner of the resource moves the registration", err == "" and (state / "moved").exists() and "setperm" not in read("crs.log"), err + read("fsrv") + "\n".join(log[-15:]))
-err = restart_case("false", True)
-check("rights are given for the change and taken away again", err == "" and (state / "moved").exists() and "-x user:" in read("crs.log") and not (state / "acl").exists(), err + read("crs.log") + "\n".join(log[-15:]))
-check("database started through Oracle Restart afterwards", "start database" in read("fsrv"), read("fsrv"))
-err = restart_case("false", False)
-check("when nothing helps the step says what is left", "only the Oracle Restart registration" in "\n".join(log) and "oratab" in "\n".join(log) and not (state / "acl").exists(), "\n".join(log[-10:]))
-(state / "moved").write_text("")
+reg_file.unlink(missing_ok=True)
+err = restart_case()
+added = [l for l in read("fsrv").splitlines() if " add database " in l]
+check("registration removed and added again from the 19c home by the oracle user", err == "" and read("reg").strip() == "19" and len(added) == 1 and added[0].startswith("%s %s " % (user, new)), err + read("fsrv") + "\n".join(log[-20:]))
+check("settings of the old registration are kept", added and all(k in added[0] for k in ("-dbname CDBRAC", "-instance cdgraca", "-role PRIMARY", "-diskgroup DATA,FRA", "-startoption open")) and "-spfile" not in added[0], str(added))
+check("services are added again", "add service -db cdgraca -service app -pdb PDB1" in read("fsrv"), read("fsrv"))
+err = restart_case(remove_works=False)
+check("a resource srvctl cannot remove is deleted with root", err == "" and "delete resource ora.cdgraca.db" in read("crs.log") and read("reg").strip() == "19", err + read("crs.log") + "\n".join(log[-20:]))
+err = restart_case(add_works=False)
+check("when adding fails the old registration comes back", "only the Oracle Restart registration" in "\n".join(log) and read("reg").strip() == "12", read("fsrv") + "\n".join(log[-20:]))
+err = restart_case(start="")
+check("a registration lost by an interrupted run is added from the saved copy", err == "" and read("reg").strip() == "19", err + read("fsrv") + "\n".join(log[-20:]))
+if reg_had is None:
+    reg_file.unlink(missing_ok=True)
+else:
+    reg_file.write_text(reg_had)
+stub(grid / "bin/crsctl", "")
 stub(new / "bin/srvctl", 'echo "Oracle home: %s"\n' % new)
 subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
 

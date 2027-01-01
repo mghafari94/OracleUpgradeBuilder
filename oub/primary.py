@@ -13,44 +13,77 @@ REGISTRY_FUNCS = r"""
 asu() { local u=$1 h=$2; shift 2; runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" ORACLE_HOME="$h" ORACLE_SID="$SID" "$@" </dev/null 2>&1; }
 conf() { asu "$ORA_USER" "$1" "$1/bin/srvctl" config database -db "$DB_UNIQUE_NAME" || true; }   # srvctl fails with PRCD-1229, the text is what counts
 registered_at() { conf "$1" | grep -F "Oracle home: $1" >/dev/null; }
+REG=/var/lib/oub/$NAME/registration.env
+# keep what the registration says, so it can be made again; $1 = home whose srvctl can read it
+reg_save() {
+  local c kv pairs
+  c=$(asu "$ORA_USER" "$1" "$1/bin/srvctl" config database -db "$DB_UNIQUE_NAME") || true
+  printf '%s\n' "$c" | grep 'Oracle home:' >/dev/null || return 1
+  say "----- registration before the change -----"; printf '%s\n' "$c"
+  pairs=$(asu "$ORA_USER" "$1" "$1/bin/srvctl" config service -db "$DB_UNIQUE_NAME") || true
+  case "$pairs" in *"Service name:"*) printf '%s\n' "$pairs" ;; esac
+  pairs=$(printf '%s\n' "$pairs" | awk -F': *' '$1=="Service name"{if(n!="")print n"|"p; n=$2; p=""} $1=="Pluggable database name"{p=$2} END{if(n!="")print n"|"p}')
+  mkdir -p "$(dirname "$REG")"
+  { for kv in "DBNAME=Database name" "INSTANCE=Database instance" "DOMAIN=Domain" "SPFILE=Spfile" "PWFILE=Password file" \
+              "START=Start options" "STOP=Stop options" "ROLE=Database role" "POLICY=Management policy" "GROUPS=Disk Groups"; do
+      printf 'REG_%s=%q\n' "${kv%%=*}" "$(printf '%s\n' "$c" | sed -n "s/^${kv#*=}: *//p" | head -1)"
+    done
+    printf 'REG_SERVICES=%q\n' "$pairs"; } > "$REG"
+}
+reg_add() {  # $1 = home to register the database with
+  local kv n pdb f
+  . "$REG" || return 1
+  local a=(add database -db "$DB_UNIQUE_NAME" -oraclehome "$1")
+  for kv in "-dbname=$REG_DBNAME" "-instance=$REG_INSTANCE" "-domain=$REG_DOMAIN" "-startoption=$REG_START" "-stopoption=$REG_STOP" \
+            "-role=$REG_ROLE" "-policy=$REG_POLICY" "-diskgroup=$REG_GROUPS"; do
+    [ -z "${kv#*=}" ] || a+=("${kv%%=*}" "${kv#*=}")
+  done
+  # a file inside a database home is left to the default of the new home; one in ASM or elsewhere keeps its path
+  for kv in "-spfile=$REG_SPFILE" "-pwfile=$REG_PWFILE"; do
+    f=${kv#*=}; case "$f" in ""|"$OLD_HOME"/*|"$NEW_HOME"/*) ;; *) a+=("${kv%%=*}" "$f") ;; esac
+  done
+  say "srvctl ${a[*]}"
+  asu "$ORA_USER" "$1" "$1/bin/srvctl" "${a[@]}" || return 1
+  printf '%s\n' "$REG_SERVICES" | while IFS='|' read -r n pdb; do
+    [ -n "$n" ] || continue
+    if [ -n "$pdb" ]; then asu "$ORA_USER" "$1" "$1/bin/srvctl" add service -db "$DB_UNIQUE_NAME" -service "$n" -pdb "$pdb"
+    else asu "$ORA_USER" "$1" "$1/bin/srvctl" add service -db "$DB_UNIQUE_NAME" -service "$n"; fi \
+      && say "WARN  service $n added again with its name and PDB only: compare its other settings with the list above" \
+      || say "WARN  service $n was not added again: add it by hand"
+  done
+  return 0
+}
 # $1 = home the registration must name afterwards, $2 = home of the srvctl to use, rest = srvctl arguments
 register() {
   local want=$1 tool=$2; shift 2
-  local res crs info acl owner before unsup u tried
+  local from res crs f
+  if [ "$want" = "$NEW_HOME" ]; then from=$OLD_HOME; else from=$NEW_HOME; fi
   ok() { conf "$want" | grep -F "Oracle home: $want" >/dev/null; }
   say "srvctl $1 $2 as $ORA_USER"
   asu "$ORA_USER" "$tool" "$tool/bin/srvctl" "$@" || true
   ok && return 0
-  say "trying with root"
+  say "===== the registration cannot be changed in place: removing it and adding it again ====="
   res="ora.$(printf '%s' "$DB_UNIQUE_NAME" | tr 'A-Z' 'a-z').db"
   crs="$GRID_HOME/bin/crsctl"
-  info=$("$crs" stat res "$res" -p 2>&1) || true
-  printf '%s\n' "$info" | grep -E '^(NAME|ACL|ORACLE_HOME|TYPE_VERSION|SPFILE|PWFILE|START_OPTIONS)=' || printf '%s\n' "$info"
-  acl=$(printf '%s\n' "$info" | grep -m1 '^ACL=' || true); acl=${acl#ACL=}
-  owner=$(printf '%s' "$acl" | sed -n 's/^owner:\([^:]*\):.*/\1/p')
-  say "resource $res is owned by '${owner:-unknown}', database software by '$ORA_USER', Grid by '$GRID_USER'"
-  tried=" $ORA_USER "
-  for u in "$owner" "$GRID_USER"; do
-    case "$tried" in *" $u "*) continue ;; esac
-    [ -n "$u" ] && [ "$u" != root ] || continue
-    tried="$tried$u "
-    say "srvctl $1 $2 as $u"
-    asu "$u" "$tool" "$tool/bin/srvctl" "$@" || true
-    ok && return 0
+  "$crs" stat res "$res" -p 2>&1 | grep -E '^(NAME|ACL)=' || true
+  for f in "orapw$SID"; do
+    [ -f "$from/dbs/$f" ] && [ ! -f "$want/dbs/$f" ] && { cp -p "$from/dbs/$f" "$want/dbs/$f" || return 1; say "copied dbs/$f"; }
   done
-  before=$(printf '%s' "$acl" | tr ',' '\n' | grep -m1 "^user:$ORA_USER:" || true)
-  say "giving $ORA_USER rights on $res for this one change (ACL before: $acl)"
-  unsup=""
-  if ! "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx"; then
-    say "WARN  crsctl refused: repeating with -unsupported"
-    unsup=-unsupported
-    "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx" $unsup || say "WARN  the rights cannot be changed"
+  if reg_save "$from"; then
+    asu "$ORA_USER" "$from" "$from/bin/srvctl" remove database -db "$DB_UNIQUE_NAME" -noprompt -force || true
+    if "$crs" stat res "$res" -p 2>/dev/null | grep '^NAME=' >/dev/null; then
+      say "WARN  srvctl did not remove it: removing the resource $res with root (the database keeps running)"
+      "$crs" delete resource "$res" -f -unsupported || true
+    fi
+    if "$crs" stat res "$res" -p 2>/dev/null | grep '^NAME=' >/dev/null; then say "WARN  the old registration could not be removed; nothing was changed"; return 1; fi
+  elif [ ! -f "$REG" ]; then
+    say "WARN  cannot read the registration and no saved copy exists"; return 1
   fi
-  asu "$ORA_USER" "$tool" "$tool/bin/srvctl" "$@" || true
-  if [ -n "$before" ]; then "$crs" setperm resource "$res" -u "$before" $unsup || say "WARN  cannot restore the entry $before"
-  else "$crs" setperm resource "$res" -x "user:$ORA_USER:rwx" $unsup || say "WARN  cannot remove the added entry user:$ORA_USER:rwx"; fi
-  "$crs" stat res "$res" -p 2>/dev/null | grep '^ACL=' || true
-  ok
+  reg_add "$want" || true
+  ok && return 0
+  say "WARN  adding it with $want failed: putting the previous registration back"
+  reg_add "$from" || say "WARN  the previous registration could not be added either; its settings are in $REG"
+  return 1
 }
 oratab_home() {  # $1 = home
   grep -q "^$SID:$1:" /etc/oratab && return 0

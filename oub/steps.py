@@ -536,7 +536,7 @@ done
 _RESTART_AS_ROOT = pri.REGISTRY_FUNCS + r"""
 known() { conf "$NEW_HOME" | grep -E 'PRCD-1229|Oracle home:' >/dev/null; }
 left=""
-if [ -f "$AU_DIR/upgrade_mode" ] || [ ! -x "$NEW_HOME/bin/srvctl" ] || ! known; then :   # the finish script reports these
+if [ -f "$AU_DIR/upgrade_mode" ] || [ ! -x "$NEW_HOME/bin/srvctl" ] || { ! known && [ ! -f "$REG" ]; }; then :   # the finish script reports these
 elif ! registered_at "$NEW_HOME"; then
   say "===== Oracle Restart registration ====="
   if register "$NEW_HOME" "$NEW_HOME" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME"; then say "PASS  registration moved to the 19c home"
@@ -667,6 +667,13 @@ elif [ ! -f "$cur" ] || cmp -s "$cur" "$tmpd/during_upgrade_pfile_$SID.ora"; the
   cp "$new" "$cur" || die "cannot write $cur"
   changed=1
 else say "PASS  $cur is not the upgrade pfile: not changed"
+fi
+# 12.2 ran with an spfile: give the 19c home one too, made from the pfile the database runs with now
+if [ ! -f "$ORACLE_HOME/dbs/spfile$SID.ora" ] && [ -f "$OLD_HOME/dbs/spfile$SID.ora" ] && [ -f "$cur" ] \
+   && ! grep -qiE '^([^#=]*\.)?spfile[[:space:]]*=' "$cur"; then
+  printf "whenever sqlerror exit failure\ncreate spfile='%s' from pfile='%s';\nexit\n" "$ORACLE_HOME/dbs/spfile$SID.ora" "$cur" \
+    | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" || die "cannot create the spfile"
+  say "PASS  spfile created in the 19c home"; changed=1
 fi
 
 say "===== network files ====="
@@ -828,7 +835,7 @@ fi
 grep "^$SID:" /etc/oratab
 [ -z "$left" ] || die "the database is upgraded and open, only the Oracle Restart registration is still on the 12.2 home. Send this log."
 """, confirm="A PDB left on 12.2 is upgraded; the parameter file, Oracle Restart and oratab are changed and the database is restarted. "
-                "If the oracle user may not change the Oracle Restart registration, root does it and may change the rights on that one resource for the moment.")
+                "If the Oracle Restart registration cannot be moved in place, it is removed and added again from the 19c home; the database itself is not touched by that.")
 
 
 def _dbua_steps(p: Project, add) -> None:
