@@ -965,7 +965,7 @@ def self_check(out: str) -> int:
         steps = plan_mod.plan(plan_mod.Project(address="x", ntp_server="ntp"))
         assert steps[0].id == "s00_detect" and len({s.id for s in steps}) == len(steps)
         fail_over = plan_mod.plan(plan_mod.Project(address="x", ntp_server="ntp", standby_mode="failover"))
-        assert {"s12_timezone", "z80_compatible", "z90_remove_home"} <= {s.id for s in fail_over}
+        assert {"s12_timezone", "z80_compatible", "s13_multimedia", "z90_remove_home"} <= {s.id for s in fail_over}
         assert win.windowTitle().endswith(__version__)
         text, rc = "OK %s, %d steps" % (__version__, len(steps)), 0
     except Exception:  # noqa: BLE001

@@ -533,6 +533,66 @@ done
 """
 
 
+# Multimedia (ORDSYS) is gone in 19c. What can stay behind in a PDB is public synonyms that are common objects there
+# but no longer exist in CDB$ROOT: no target, always invalid (ORA-65047 in utlrp).
+_MULTIMEDIA = _PER_CONTAINER + r"""
+lines() {  # $1 = container, $2 = query; one value per line. An empty result is not an error.
+  local out
+  out=$({ printf 'whenever sqlerror exit failure\nset pages 0 lines 400 tab off feedback off heading off define off\nalter session set container=%s;\n%s\nexit\n' "$1" "$2"; } \
+    | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba") || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out" | sed 's/[[:space:]]*$//' | grep -v '^$'
+  return 0
+}
+MM_NAME="(object_name like 'ORD%' or object_name like 'SI\\_%' escape '\\')"
+STUB="from dba_objects o where o.owner='PUBLIC' and o.object_type='SYNONYM' and o.status='INVALID' and o.oracle_maintained='Y' and o.sharing='METADATA LINK' and $MM_NAME and not exists (select 1 from dba_synonyms s where s.owner='PUBLIC' and s.synonym_name=o.object_name) and not exists (select 1 from dba_users where username='ORDSYS')"
+APP="(select username from dba_users where oracle_maintained='N')"
+USES="select 'column '||owner||'.'||table_name||'.'||column_name||' uses '||data_type from dba_tab_columns where owner in $APP and data_type_owner in ('ORDSYS','PUBLIC') and (data_type like 'ORD%' or data_type like 'SI\\_%' escape '\\')
+union all
+select lower(type)||' '||owner||'.'||name||' uses '||referenced_name from dba_dependencies where owner in $APP and referenced_owner in ('ORDSYS','PUBLIC') and (referenced_name like 'ORD%' or referenced_name like 'SI\\_%' escape '\\') and referenced_name in (select object_name $STUB union select object_name from dba_objects where owner='ORDSYS');"
+WORDS="(^|[^A-Za-z0-9_\$#])(ORDSYS\.|ORDIMAGE|ORDAUDIO|ORDVIDEO|ORDDOC|ORDDICOM|ORD_IMAGE|ORD_DICOM|SI_STILLIMAGE)([^A-Za-z0-9_\$#]|\$)"
+SRC="select lower(type)||' '||owner||'.'||name||' line '||line||': '||substr(trim(replace(text,chr(10),' ')),1,120) from dba_source where owner in $APP and regexp_like(text,'$WORDS','i') and rownum <= 20;"
+root=$(lines 'CDB$ROOT' "select object_name from dba_objects where owner='PUBLIC' and object_type='SYNONYM';") || die "cannot read CDB\$ROOT: nothing was changed"
+[ -n "$root" ] || die "no public synonym found in CDB\$ROOT: nothing was changed"
+pdbs=$(lines 'CDB$ROOT' "select name||'|'||open_mode from v\$pdbs order by con_id;") || die "cannot list the PDBs: nothing was changed"
+for row in $(printf '%s\n' "$pdbs" | tr -d ' '); do
+  c=${row%%|*}; mode=${row#*|}
+  say "===== $c ====="
+  n=$(lines "$c" "select count(*) from dba_users where username='ORDSYS';" | tr -dc '0-9')
+  [ "$n" = 0 ] || { say "ORDSYS exists (or cannot be checked): nothing is changed in this container"; continue; }
+  if [ "$mode" = READWRITE ] || [ "$mode" = MIGRATE ]; then
+    src=$(lines "$c" "$SRC") || src="cannot read dba_source"
+    [ -z "$src" ] || { say "WARN  application code that names Multimedia; it cannot work on 19c:"; printf '%s\n' "$src"; }
+  fi
+  found=$(lines "$c" "select object_name $STUB order by 1;") || die "cannot read $c (is it open?): $found"
+  names=$(printf '%s\n' "$found" | grep -E '^(ORD|SI_)[A-Z0-9_$#]*$' | grep -vxF -f <(printf '%s\n' "$root"))
+  if [ -z "$names" ]; then say "no leftover Multimedia synonym"; continue; fi
+  count=$(printf '%s\n' "$names" | wc -l)
+  used=$(lines "$c" "$USES") || die "cannot check what uses Multimedia in $c: nothing was dropped here"
+  if [ -n "$used" ]; then
+    printf '%s\n' "$used"
+    die "$c: the application uses Multimedia (above), which 19c does not have. Nothing was dropped here."
+  fi
+  case "$mode" in READWRITE|MIGRATE) ;; *) say "WARN  $count leftover synonym(s), but $c is $mode: left as they are"; continue ;; esac
+  say "dropping $count leftover public synonym(s): no target, not in CDB\$ROOT, used by no application object"
+  printf '%s\n' "$names"
+  { printf 'alter session set container=%s;\nalter session set "_oracle_script"=true;\n' "$c"
+    printf 'drop public synonym %s;\n' $names
+  } | sq || say "read the errors above"
+  left=$(lines "$c" "select object_name $STUB;" | grep -cxF -f <(printf '%s\n' "$names"))
+  [ "$left" = 0 ] || die "$c: $left synonym(s) could not be dropped"
+  say "PASS  $c: $count leftover synonym(s) dropped"
+done
+"""
+
+
+def _multimedia_step(add) -> None:
+    add("s13_multimedia", "Remove Multimedia leftovers", "Test",
+        "19c has no Oracle Multimedia. Drops the ORD*/SI_* public synonyms that stayed behind in a PDB without a target "
+        "and without a counterpart in CDB$ROOT. It first checks that no application object or column uses Multimedia and "
+        "stops without dropping if one does.", _AU_PRE + _ora(_MULTIMEDIA), repeatable=True,
+        confirm="Leftover Multimedia public synonyms are dropped in the PDBs. Nothing else is touched.")
+
+
 # after the upgrade: what upgrade mode leaves out. Runs as the Oracle owner, with the 19c home.
 # Runs as root before the finish script, which then restarts the database through Oracle Restart.
 _RESTART_AS_ROOT = pri.REGISTRY_FUNCS + r"""
@@ -935,6 +995,7 @@ def _primary_before(add) -> None:
 
 
 def _primary_after(add) -> None:
+    _multimedia_step(add)
     add("s13_validate", "Validate the upgraded database", "Test",
         "Components, SQL patches and PDB state. All components should be VALID (or OPTION OFF). Then recompiles and lists only the objects that became invalid compared with the list saved on 12.2.",
         _AU_PRE + _ora(_VALIDATE + pri.INVALID_FUNCS + pri.INVALID_COMPARE), repeatable=True)
@@ -1405,6 +1466,7 @@ SQL
     _timezone_step(add)
     if p.standby_mode == "failover":
         _compatible_step(add, "failover")
+    _multimedia_step(add)
     add("s13_validate", "Validate the upgraded database", "Test",
         "Components, SQL patches and PDB state. All components should be VALID (or OPTION OFF). Then recompiles and lists only the objects that became invalid compared with the list saved on 12.2.",
         _AU_PRE + _ora(_VALIDATE + pri.INVALID_FUNCS + pri.INVALID_COMPARE), repeatable=True)

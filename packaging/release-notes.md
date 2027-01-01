@@ -1,7 +1,6 @@
-# 3.14.0
+New step "Remove Multimedia leftovers" (before Validate).
 
-Invalid objects are compared automatically.
-
-- The AutoUpgrade analyze / upgrade (or DBUA) steps save the list of invalid objects while the database is on 12.2.
-- **Validate** recompiles and then lists only the objects that became invalid, with the first compile error of each.
-- A database upgraded before this version: the new step reads the list from the primary (still 12.2).
+- 19c has no Oracle Multimedia. The step drops the ORD*/SI_* public synonyms left in a PDB with no target and no counterpart in CDB$ROOT.
+- It stops without dropping if an application column or object uses Multimedia, and warns about application code that names it.
+- Nothing is changed where the ORDSYS user exists.
+- Application code errors (for example a procedure that refers to a missing table) are not changed by the tool.
