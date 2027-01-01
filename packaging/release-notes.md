@@ -1,6 +1,11 @@
-Download the `.exe` file and run it. One file, nothing else to install.
+# 3.11.0
 
-- Fix: the Finish step still failed with CRS-0245 when the Oracle Restart resource belongs to the Grid user. When it cannot be changed in place, the program now saves its settings, removes it and adds it again from the 19c home as the database owner. If adding fails, the old registration is put back. The database itself is not touched.
-- Fix: Finish now gives the 19c home an spfile when 12.2 had one and the database was left running on a pfile.
-- Services are added again with name and PDB only; compare other service settings with the list printed in the log.
-- The Oracle Restart part is tested with stubs only: there is no Grid Infrastructure in the test lab.
+New last step in every plan: **Remove the 12.2 home** (optional, no way back after it).
+
+It deletes nothing unless all of this is true:
+- the database runs on 19c and no guaranteed restore point is left (on a primary, no standby destination is deferred)
+- no data, temp, redo or control file, parameter or wallet of the database is inside the old home
+- no process runs from it; `/etc/oratab`, Oracle Restart, listener and parameter files do not point to it
+
+Then it saves a compressed copy in the stage folder, moves the owner's shell profile and crontab to the 19c home
+(old copies kept), detaches the home from the Oracle inventory and deletes it.

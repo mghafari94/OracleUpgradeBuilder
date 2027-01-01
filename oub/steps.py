@@ -193,9 +193,10 @@ def _head(p: Project) -> str:
 ORIG=/var/lib/oub/$NAME/originals.env
 H=$(hostname -s)
 @@REFUSE@@[ "${H,,}" = "${HOSTNAME,,}" ] || die "host name is $H but the project expects $HOSTNAME. Nothing was done."
-[ -x "$OLD_HOME/bin/oracle" ] || die "no 12.2 home at $OLD_HOME"
+REMOVED=""; [ -f "/var/lib/oub/$NAME/old_home_removed" ] && [ ! -e "$OLD_HOME/bin/oracle" ] && REMOVED=1
+[ -n "$REMOVED" ] || [ -x "$OLD_HOME/bin/oracle" ] || die "no 12.2 home at $OLD_HOME"
 [ -x "$GRID_HOME/bin/crsctl" ] || die "no Grid home at $GRID_HOME"
-ORA_USER=$(stat -c %U "$OLD_HOME/bin/oracle")
+if [ -n "$REMOVED" ]; then ORA_USER=$(stat -c %U "$NEW_HOME/bin/oracle"); else ORA_USER=$(stat -c %U "$OLD_HOME/bin/oracle"); fi
 GRID_USER=$(stat -c %U "$GRID_HOME/bin")
 [ "$GRID_USER" = root ] && GRID_USER=$(stat -c %U "$GRID_HOME/bin/kfod" 2>/dev/null || echo grid)
 CUR_HOME=""
@@ -203,6 +204,7 @@ PMON=$(pgrep -f "^ora_pmon_${SID}\$" | head -1)
 if [ -n "$PMON" ]; then exe=$(readlink "/proc/$PMON/exe" 2>/dev/null); case "$exe" in */bin/oracle) CUR_HOME=${exe%/bin/oracle} ;; esac; fi
 if [ -z "$CUR_HOME" ]; then CUR_HOME=$(awk -F: -v s="$SID" '$1==s {print $2; exit}' /etc/oratab 2>/dev/null); fi
 CUR_HOME=${CUR_HOME:-$OLD_HOME}
+[ -z "$REMOVED" ] || CUR_HOME=$NEW_HOME
 say "host=$H sid=$SID home=$CUR_HOME oracle_user=$ORA_USER grid_user=$GRID_USER"
 """
     refuse = '[ "${H,,}" = "${PRIMARY_HOSTNAME,,}" ] && die "this is the PRIMARY server ($H). Nothing was done."\n'
@@ -974,6 +976,16 @@ fi
 """, confirm="PRODUCTION: everything written since the restore point is LOST and the database goes back to 12.2.")
 
 
+def _remove_old_home(add, mode: str) -> None:
+    add("z90_remove_home", "Remove the 12.2 home (no way back after this)", "Finish up",
+        "Only when everything runs well on 19c. First checks that no process, database file, parameter, wallet, Oracle Restart "
+        "resource, listener or oratab line uses the old home and that no guaranteed restore point is left. Then saves a "
+        "compressed copy in the stage folder, moves the profile and cron entries of the owner to the 19c home, removes the "
+        "home from the inventory and deletes it.",
+        _ora(pri.REMOVE_CHECK_ROLE[mode] + pri.REMOVE_CHECK_DB) + pri.REMOVE_HOME,
+        confirm="The 12.2 home is DELETED. The database can not be downgraded or flashed back to 12.2 any more.")
+
+
 def _redo_steps(add) -> None:
     add("r10_switch", "Move this standby to 19c and apply the redo of the upgrade", "Upgrade",
         "Stops redo apply, copies password, parameter, broker and network files to the 19c home, moves the Oracle Restart "
@@ -1288,11 +1300,13 @@ run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME
     # ---- upgrade
     if redo:
         _redo_steps(add)
+        _remove_old_home(add, "redo")
         return steps
     if primary:
         _primary_before(add)
         (_dbua_steps(p, add) if p.method == "dbua" else _au_steps(p, add, au_pre, cfg))
         _primary_after(add)
+        _remove_old_home(add, "primary")
         return steps
     add("s09_isolate", "Block database links on the standby", "Upgrade",
         "Lists all database links, then sets open_links=0 and job_queue_processes=0 and restarts the standby, so the "
@@ -1378,6 +1392,7 @@ SQL
                 st.help = "Archived logs fill the FRA while the application is tested. If it fills up, the database stops."
             if st.id == "s15_app_test":
                 st.help = "Point the test application to this server and the PDB, and test. Mark as done when finished."
+        _remove_old_home(add, "failover")
         return steps
 
     # ---- return

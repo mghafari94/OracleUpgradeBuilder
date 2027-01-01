@@ -310,3 +310,86 @@ select * from v$archive_gap;
 select con_id, name, open_mode from v$containers order by 1;
 SQL
 """
+
+# ---- remove the old home. Every check runs first; anything that still points into it stops the step.
+REMOVE_CHECK_DB = r"""
+[ "$(sqv 'select version from v$instance;' | cut -d. -f1)" = 19 ] || die "the database is not on 19c: nothing was removed"
+n=$(sqv "select count(*) from v\$restore_point where guarantee_flashback_database='YES';")
+[ "$n" = 0 ] || die "$n guaranteed restore point(s) still exist: the way back needs the old home. Drop them first; nothing was removed"
+used=$(printf "set pages 0 feedback off lines 600 trimspool on\n
+select 'parameter '||name||' = '||value from v\$parameter where instr(value,'%s/')>0;
+select 'data file '||name from v\$datafile where instr(name,'%s/')>0;
+select 'temp file '||name from v\$tempfile where instr(name,'%s/')>0;
+select 'redo log '||member from v\$logfile where instr(member,'%s/')>0;
+select 'control file '||name from v\$controlfile where instr(name,'%s/')>0;
+select 'change tracking file '||filename from v\$block_change_tracking where instr(filename,'%s/')>0;
+select 'wallet '||wrl_parameter from v\$encryption_wallet where instr(wrl_parameter,'%s/')>0 and status <> 'NOT_AVAILABLE';
+exit\n" "$OLD_HOME" "$OLD_HOME" "$OLD_HOME" "$OLD_HOME" "$OLD_HOME" "$OLD_HOME" "$OLD_HOME" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba) || die "cannot check the database: nothing was removed"
+used=$(printf '%s\n' "$used" | sed '/^[[:space:]]*$/d')
+[ -z "$used" ] || { printf '%s\n' "$used"; die "the database still uses files inside $OLD_HOME (listed above): nothing was removed"; }
+say "PASS  the database uses nothing inside the old home"
+if [ "$(sqv 'select open_mode from v$database;')" = "READ WRITE" ]; then
+  d=$(printf "set pages 0 feedback off lines 600\nselect distinct directory_name||' -> '||directory_path from cdb_directories where instr(directory_path,'%s/')>0;\nexit\n" "$OLD_HOME" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | sed '/^[[:space:]]*$/d')
+  [ -z "$d" ] || { say "WARN  directory objects still point into the old home (change them if the application uses one):"; printf '%s\n' "$d"; }
+fi
+"""
+
+REMOVE_CHECK_ROLE = {
+    "primary": r"""
+[ "$(role)" = PRIMARY ] || die "not a primary"
+for d in $(remote_dests); do s=$(sqv "select lower(value) from v\$parameter where name='log_archive_dest_state_${d##*_}';"); [ "$s" != defer ] || die "$d is still deferred: finish the standbys first; nothing was removed"; done
+""",
+    "failover": '\n[ "$(role)" = PRIMARY ] || die "not the independent database"\n',
+    "redo": '\n[ "$(role)" = "PHYSICAL STANDBY" ] || die "not a physical standby"\n',
+}
+
+REMOVE_HOME = r"""
+for h in "$OLD_HOME" "$NEW_HOME" "$GRID_HOME"; do case "$h" in /*/*/*) ;; *) die "unexpected home path '$h': nothing was removed" ;; esac; done
+case "$NEW_HOME/" in "$OLD_HOME"/*) die "the 19c home is inside the 12.2 home: nothing was removed" ;; esac
+case "$GRID_HOME/" in "$OLD_HOME"/*) die "the Grid home is inside the 12.2 home: nothing was removed" ;; esac
+case "$OLD_HOME/" in "$NEW_HOME"/*|"$GRID_HOME"/*) die "the 12.2 home is inside another home: nothing was removed" ;; esac
+[ ! -L "$OLD_HOME" ] || die "$OLD_HOME is a link: nothing was removed"
+[ -f "$OLD_HOME/bin/oracle" ] || die "$OLD_HOME does not look like a database home: nothing was removed"
+
+bad=0
+p=$(for e in /proc/[0-9]*/exe; do x=$(readlink "$e" 2>/dev/null) || continue; case "$x" in "$OLD_HOME"/*) i=${e%/exe}; printf '%s %s\n' "${i#/proc/}" "$x" ;; esac; done)
+[ -z "$p" ] || { say "FAIL  programs are running from the old home:"; printf '%s\n' "$p"; bad=1; }
+o=$(awk -F: -v h="$OLD_HOME" '!/^[[:space:]]*#/ && NF>1 {split($2,a,/[ \t]/); if (a[1]==h) print}' /etc/oratab)
+[ -z "$o" ] || { say "FAIL  /etc/oratab still names the old home:"; printf '%s\n' "$o"; bad=1; }
+r=$("$GRID_HOME/bin/crsctl" stat res -p 2>&1) || { say "FAIL  cannot read the Oracle Restart resources"; bad=1; }
+r=$(printf '%s\n' "$r" | awk -v h="$OLD_HOME" '/^NAME=/{n=substr($0,6)} index($0,h"/") || index($0"/",h"/") {print n": "$0}')
+[ -z "$r" ] || { say "FAIL  Oracle Restart resources still use the old home:"; printf '%s\n' "$r"; bad=1; }
+f=$(grep -sHF "$OLD_HOME" "$NEW_HOME"/network/admin/*.ora "$NEW_HOME"/dbs/*.ora "$GRID_HOME"/network/admin/*.ora | grep -v ':[[:space:]]*#')
+[ -z "$f" ] || { say "FAIL  configuration files still point into the old home:"; printf '%s\n' "$f"; bad=1; }
+[ "$bad" = 0 ] || die "the old home is still in use: nothing was removed"
+say "PASS  nothing on this server runs from or points to the old home"
+
+# a copy first, so that the home can be put back by hand
+BK="$STAGE_DIR/old_home_$(date +%Y%m%d_%H%M%S).tar.gz"
+need=$(du -sk "$OLD_HOME" | cut -f1); mkdir -p "$STAGE_DIR"; free=$(df -Pk "$STAGE_DIR" | awk 'NR==2{print $4}')
+[ "$free" -gt "$need" ] || die "not enough room in $STAGE_DIR for a copy of the old home ($((need / 1048576)) GB): nothing was removed"
+say "saving a copy to $BK ($((need / 1048576)) GB before compression)"
+tar -czf "$BK" -C "$(dirname "$OLD_HOME")" "$(basename "$OLD_HOME")" || die "cannot save the copy: nothing was removed"
+chmod 600 "$BK"
+
+# shell profiles and cron jobs of the owner move to the new home
+H_DIR=$(getent passwd "$ORA_USER" | cut -d: -f6)
+for f in "$H_DIR/.bash_profile" "$H_DIR/.bashrc" "$H_DIR/.profile"; do
+  [ -f "$f" ] && grep -qF "$OLD_HOME" "$f" || continue
+  cp -p "$f" "$f.before_oub" || die "cannot save $f"
+  sed -i "s|$OLD_HOME|$NEW_HOME|g" "$f"; say "changed $f (old copy: $f.before_oub)"
+done
+cr=$(crontab -l -u "$ORA_USER" 2>/dev/null) || cr=""
+case "$cr" in *"$OLD_HOME"*)
+  printf '%s\n' "$cr" > "$STAGE_DIR/crontab_$ORA_USER.before_oub" || die "cannot save the crontab"
+  printf '%s\n' "$cr" | sed "s|$OLD_HOME|$NEW_HOME|g" | crontab -u "$ORA_USER" - || die "cannot change the crontab"
+  say "changed the crontab of $ORA_USER (old copy: $STAGE_DIR/crontab_$ORA_USER.before_oub)" ;;
+esac
+s=$(grep -rlF "$OLD_HOME" "$H_DIR" /etc/profile.d --include='*.sh' --include='*.env' --include='*.rman' 2>/dev/null | head -20)
+[ -z "$s" ] || { say "WARN  these scripts still name the old home, change them yourself:"; printf '%s\n' "$s"; }
+
+runuser -u "$ORA_USER" -- "$OLD_HOME/oui/bin/runInstaller" -silent -detachHome ORACLE_HOME="$OLD_HOME" || die "cannot remove the home from the Oracle inventory: nothing was deleted (copy: $BK)"
+mkdir -p "/var/lib/oub/$NAME" && printf '%s\n' "$OLD_HOME" > "/var/lib/oub/$NAME/old_home_removed"
+rm -rf -- "$OLD_HOME" || die "could not delete all of $OLD_HOME"
+say "PASS  $OLD_HOME is removed. Copy kept in $BK: delete it when you are sure"
+"""

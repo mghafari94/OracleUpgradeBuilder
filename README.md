@@ -77,3 +77,7 @@ and cannot be switched off. The DBUA path has not been run against a real DBUA.
 ## Components page
 
 Detects the database components in every container. Only Workspace Manager and Oracle Text can be removed, and only when no user object uses them. XDB is mandatory since 12c. Removal cannot be undone.
+
+## Removing the 12.2 home
+
+The last step of each plan removes the old home after checking that nothing uses it. Run it only when the application works well on 19c: after it there is no downgrade or flashback to 12.2. A compressed copy stays in the stage folder.
