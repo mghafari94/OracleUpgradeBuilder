@@ -11,8 +11,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QSyntaxHighlighter, QTextCharFormat
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
                                QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -97,6 +97,37 @@ class Worker(QObject):
             self.finished.emit(None, "Stopped waiting. The step keeps running on the server; run it again to re-attach.")
         except Exception as exc:  # noqa: BLE001 - every error is shown to the user
             self.finished.emit(None, str(exc) or type(exc).__name__)
+
+
+DIALOG_WIDTH = 560
+
+
+def text_dialog(parent, title: str, message: str):
+    """A question with one text box. The width is fixed; a long message continues on the next line."""
+    d = QDialog(parent)
+    d.setWindowTitle(title)
+    box = QVBoxLayout(d)
+    box.setContentsMargins(20, 16, 20, 16)
+    box.setSpacing(12)
+    label = QLabel(message)
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(True)
+    label.setFixedWidth(DIALOG_WIDTH - 40)
+    edit = QLineEdit()
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(d.accept)
+    buttons.rejected.connect(d.reject)
+    for w in (label, edit, buttons):
+        box.addWidget(w)
+    box.setSizeConstraint(QVBoxLayout.SetFixedSize)
+    edit.setFocus()
+    return d, edit
+
+
+def ask_text(parent, title: str, message: str):
+    d, edit = text_dialog(parent, title, message)
+    ok = d.exec() == QDialog.Accepted
+    return edit.text(), ok
 
 
 class HostKeyAsker(QObject):
@@ -325,7 +356,7 @@ class MainWindow(QMainWindow):
             return
         if not self.apply():
             return
-        text, ok = QInputDialog.getText(
+        text, ok = ask_text(
             self, "Remove components", "Remove %s from every container of this database.\n\nThis cannot be undone. "
             "You must have a backup or a restore point. An application that builds Oracle Text or Workspace Manager "
             "calls at run time is not detected: ask the application owners first.\n\nType the host name (%s) to "
@@ -673,7 +704,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Files", "\n".join(wrong))
                 return
         if s.confirm:
-            text, ok = QInputDialog.getText(self, "Confirm: " + s.title,
+            text, ok = ask_text(self, "Confirm: " + s.title,
                                             "%s\n\nType the host name of this server (%s) to run it:" % (s.confirm, self.project.hostname))
             if not ok or text.strip() != self.project.hostname:
                 return
@@ -770,7 +801,7 @@ class MainWindow(QMainWindow):
         if not s or not self.apply():
             return
         s = self._current()
-        text, ok = QInputDialog.getText(self, "Mark as done", "Only if you finished this step yourself and checked it.\n"
+        text, ok = ask_text(self, "Mark as done", "Only if you finished this step yourself and checked it.\n"
                                         "Type DONE:")
         if ok and text.strip() == "DONE":
             self._manual_done(s)
