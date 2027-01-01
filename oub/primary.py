@@ -393,3 +393,92 @@ mkdir -p "/var/lib/oub/$NAME" && printf '%s\n' "$OLD_HOME" > "/var/lib/oub/$NAME
 rm -rf -- "$OLD_HOME" || die "could not delete all of $OLD_HOME"
 say "PASS  $OLD_HOME is removed. Copy kept in $BK: delete it when you are sure"
 """
+
+# ---- time zone file of CDB$ROOT and of every PDB. PDB$SEED cannot be changed (Oracle documentation).
+TIMEZONE = r"""
+[ "$(sqv 'select version from v$instance;' | cut -d. -f1)" = 19 ] || die "the database is not on 19c"
+[ "$(sqv 'select open_mode from v$database;')" = "READ WRITE" ] || die "the database is not open read write (a standby gets the change through redo)"
+latest=$(sqv 'select dbms_dst.get_latest_timezone_version from dual;')
+case "$latest" in ""|*[!0-9]*) die "cannot read the newest time zone version of the 19c home: $latest" ;; esac
+tzv() { sqv "alter session set container=\"$1\";
+select version from v\$timezone_file;"; }
+tzs() { sqv "alter session set container=\"$1\";
+select property_value from database_properties where property_name='DST_UPGRADE_STATE';"; }
+pdbs() { printf "set pages 0 feedback off\nselect name from v\$containers where name not in ('CDB\$ROOT','PDB\$SEED') order by con_id;\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | sed 's/[[:space:]]*$//' | grep -v '^$' || true; }
+open_all() { printf 'alter pluggable database all open;\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba >/dev/null; }
+upgrade_one() {
+  local c=$1 v
+  v=$(tzv "$c")
+  if [ "$v" = "$latest" ] && [ "$(tzs "$c")" = NONE ]; then say "PASS  $c is already on time zone version $latest"; return 0; fi
+  say "===== $c: time zone version $v -> $latest (the container is restarted) ====="
+  "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba <<SQL
+whenever oserror exit failure
+set serveroutput on
+alter session set container="$c";
+@?/rdbms/admin/utltz_upg_check.sql
+@?/rdbms/admin/utltz_upg_apply.sql
+exit
+SQL
+  [ "$c" != 'CDB$ROOT' ] || open_all
+  v=$(tzv "$c")
+  [ "$v" = "$latest" ] && [ "$(tzs "$c")" = NONE ] || die "$c: version is $v and DST_UPGRADE_STATE is $(tzs "$c") (wanted $latest and NONE): read the errors above. Check that the database is not left in upgrade mode"
+  say "PASS  $c is on time zone version $latest"
+}
+say "newest time zone version in the 19c home: $latest"
+open_all
+upgrade_one 'CDB$ROOT'
+list=$(pdbs)
+for c in $list; do upgrade_one "$c"; done
+open_all
+printf 'set lines 120\nselect name, open_mode, restricted from v$pdbs;\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba
+say "NOTE  PDB\$SEED keeps its old version: a PDB created later from the seed needs this step again"
+"""
+
+# ---- compatible=19: one value for the whole container database, and no way back after it
+COMPAT_STANDBYS = r"""
+for d in $(remote_dests); do
+  n=${d##*_}
+  s=$(sqv "select lower(value) from v\$parameter where name='log_archive_dest_state_$n';")
+  [ "$s" != defer ] || die "$d is deferred: finish the standbys first; nothing was changed"
+  svc=$(sqv "select destination from v\$archive_dest where dest_id=$n;")
+  v=$({ printf 'connect sys/"%s"@%s as sysdba\nset pages 0 feedback off heading off\n' "$OUB_SYS_PW" "$svc"
+        printf "select value from v\$parameter where name='compatible';\nexit\n"; } | "$ORACLE_HOME/bin/sqlplus" -L -s /nolog | sed 's/[[:space:]]//g' | grep -v '^$' | tail -1)
+  case "$v" in 19.*) say "PASS  standby $svc has compatible=$v" ;; *) die "standby '$svc': compatible is not 19 or cannot be read ($v). Set it on every standby first; nothing was changed" ;; esac
+done
+"""
+
+COMPATIBLE = r"""
+[ "$(sqv 'select version from v$instance;' | cut -d. -f1)" = 19 ] || die "the database is not on 19c"
+r=$(role); c=$(sqv "select value from v\$parameter where name='compatible';")
+say "role=$r compatible=$c"
+one() { printf 'set feedback off\n%s\nexit\n' "$1" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba; }
+case "$c" in
+  19.*) say "compatible is already $c" ;;
+  *)
+    [ -n "$(sqv "select value from v\$parameter where name='spfile';")" ] || die "the database runs without an spfile: run the Finish step first; nothing was changed"
+    @@STANDBYS@@
+    [ "$r" = "PHYSICAL STANDBY" ] && { one 'alter database recover managed standby database cancel;' >/dev/null || true; }
+    for g in $(printf "set pages 0 feedback off\nselect name from v\$restore_point where guarantee_flashback_database='YES';\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | grep -v '^$' || true); do
+      say "dropping the guaranteed restore point $g (it cannot be used after this change)"
+      printf 'drop restore point %s;\n' "$g" | sq || die "cannot drop $g; compatible is not changed"
+    done
+    sq <<'SQL' || die "cannot set compatible"
+alter system set compatible='19.0.0' scope=spfile sid='*';
+SQL
+    one 'shutdown immediate' || die "cannot stop the database"
+    if [ "$r" = "PHYSICAL STANDBY" ]; then
+      one 'startup mount' || die "cannot start the database: read the error above"
+      one 'alter database recover managed standby database disconnect from session;'
+    else
+      one 'startup' || die "cannot start the database: read the error above"
+    fi ;;
+esac
+[ "$r" = "PHYSICAL STANDBY" ] || one 'alter pluggable database all open;' >/dev/null || true
+for n in $(printf "set pages 0 feedback off\nselect name from v\$containers where open_mode <> 'MOUNTED' or con_id=1 order by con_id;\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | grep -v '^$'); do
+  v=$(sqv "alter session set container=\"$n\";
+select value from v\$parameter where name='compatible';")
+  case "$v" in 19.*) say "PASS  $n compatible=$v" ;; *) die "$n: compatible=$v" ;; esac
+done
+o=$(sqv "select value from v\$parameter where name='optimizer_features_enable';")
+case "$o" in 19.*) say "PASS  optimizer_features_enable=$o" ;; *) say "WARN  optimizer_features_enable=$o: the optimizer still behaves like that release. Set it to the 19c value before an application test if you want 19c plans" ;; esac
+"""

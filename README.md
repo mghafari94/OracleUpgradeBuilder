@@ -81,3 +81,7 @@ Detects the database components in every container. Only Workspace Manager and O
 ## Removing the 12.2 home
 
 The last step of each plan removes the old home after checking that nothing uses it. Run it only when the application works well on 19c: after it there is no downgrade or flashback to 12.2. A compressed copy stays in the stage folder.
+
+## Time zone and compatible
+
+The time zone step upgrades CDB$ROOT and each PDB. The compatible step drops guaranteed restore points and sets compatible=19.0.0: run it on every standby before the primary. There is no way back to 12.2 afterwards.

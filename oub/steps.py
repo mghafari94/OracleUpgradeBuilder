@@ -986,6 +986,26 @@ def _remove_old_home(add, mode: str) -> None:
         confirm="The 12.2 home is DELETED. The database can not be downgraded or flashed back to 12.2 any more.")
 
 
+def _timezone_step(add) -> None:
+    add("s12_timezone", "Upgrade the time zone file (CDB and PDBs)", "Upgrade",
+        "Brings CDB$ROOT and every PDB to the newest time zone version of the 19c home with Oracle's utltz scripts. Each "
+        "container is restarted. A container that is already there is skipped. PDB$SEED cannot be changed.",
+        _ora(pri.TIMEZONE),
+        confirm="The database and its PDBs are restarted in upgrade mode, one after the other. Sessions are disconnected.")
+
+
+def _compatible_step(add, mode: str) -> None:
+    standbys = pri.COMPAT_STANDBYS.strip() if mode == "primary" else ":"
+    note = {"primary": " Run it on every standby first: it is checked here, over the network.",
+            "redo": " On a standby run it BEFORE the primary.", "failover": ""}[mode]
+    add("z80_compatible", "Set compatible=19.0.0 (no way back after this)", "Upgrade" if mode == "failover" else "Finish up",
+        "compatible is one value for the whole container database, so every PDB gets it; each container is checked. "
+        "Guaranteed restore points are dropped first and the database is restarted. After it there is no flashback or "
+        "downgrade to 12.2." + note,
+        _ora(pri.COMPATIBLE.replace("@@STANDBYS@@", standbys)), needs_password=mode == "primary",
+        confirm="NO WAY BACK: restore points are dropped, compatible becomes 19.0.0 and the database is restarted.")
+
+
 def _redo_steps(add) -> None:
     add("r10_switch", "Move this standby to 19c and apply the redo of the upgrade", "Upgrade",
         "Stops redo apply, copies password, parameter, broker and network files to the 19c home, moves the Oracle Restart "
@@ -1300,12 +1320,15 @@ run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME
     # ---- upgrade
     if redo:
         _redo_steps(add)
+        _compatible_step(add, "redo")
         _remove_old_home(add, "redo")
         return steps
     if primary:
         _primary_before(add)
         (_dbua_steps(p, add) if p.method == "dbua" else _au_steps(p, add, au_pre, cfg))
+        _timezone_step(add)
         _primary_after(add)
+        _compatible_step(add, "primary")
         _remove_old_home(add, "primary")
         return steps
     add("s09_isolate", "Block database links on the standby", "Upgrade",
@@ -1374,6 +1397,9 @@ SQL
     else:
         _au_steps(p, add, au_pre, cfg)
 
+    _timezone_step(add)
+    if p.standby_mode == "failover":
+        _compatible_step(add, "failover")
     add("s13_validate", "Validate the upgraded database", "Test",
         "Components, SQL patches, PDB state and invalid objects. All components should be VALID (or OPTION OFF).",
         _ora(_VALIDATE), repeatable=True)
