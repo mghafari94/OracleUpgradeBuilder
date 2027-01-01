@@ -430,6 +430,36 @@ check("fix drops it", err == "" and not (state / "syn").exists(), err + "\n".joi
 err = run(proj, "s11_blockers")
 check("check is clean afterwards", err == "", err + "\n".join(log[-20:]))
 
+# finish after the upgrade
+(tmp / "au/upgrade_mode").unlink(missing_ok=True)
+fin = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *dba_registry*) echo 1 ;;\nesac\n' % state
+stub(new / "bin/sqlplus", fin)
+stub(new / "bin/srvctl", 'echo "$*" >> %s/fsrv\ncase "$1" in\n config) [ -f %s/moved ] && echo "Oracle home: %s" || { echo PRCD-1229; exit 1; } ;;\n upgrade) touch %s/moved ;;\nesac\n' % (state, state, new, state))
+sid = proj.sid
+(new / "network/admin").mkdir(parents=True, exist_ok=True)
+oh = Path(proj.old_home); (oh / "network/admin").mkdir(parents=True, exist_ok=True); (oh / "network/admin/tnsnames.ora").write_text("A=B\n")
+(oh / "dbs").mkdir(exist_ok=True); (oh / "dbs" / ("init%s.ora" % sid)).write_text("compatible='12.2.0'\nold=1\n")
+(new / "dbs" / ("spfile%s.ora" % sid)).unlink(missing_ok=True)
+cur = new / "dbs" / ("init%s.ora" % sid); cur.write_text("cluster_database=FALSE\n")
+subprocess.run(["chown", "-R", user, str(new), str(oh)], check=True)
+tab_before = tab.read_text() if tab.exists() else None
+tab.write_text("%s:%s:N\n" % (sid, oh))
+err = run(proj, "s12_finish")
+srv = (state / "fsrv").read_text()
+check("finish runs", err == "", err + "\n".join(log[-25:]))
+check("upgrade pfile replaced and saved", "old=1" in cur.read_text() and Path(str(cur) + ".upgrade_time").exists(), cur.read_text())
+check("registration moved and database started", "upgrade database" in srv and "start database" in srv, srv)
+check("oratab points to 19c", tab.read_text().startswith("%s:%s:N" % (sid, new)), tab.read_text())
+check("tnsnames copied", (new / "network/admin/tnsnames.ora").exists())
+cur.write_text("compatible='12.2.0'\nmine=1\n")
+err = run(proj, "s12_finish")
+check("a second run keeps an edited pfile", err == "" and "mine=1" in cur.read_text(), err + cur.read_text())
+(tmp / "au/upgrade_mode").write_text("")
+err = run(proj, "s12_finish")
+check("finish refused while the upgrade is unfinished", "not finished" in "\n".join(log), "\n".join(log[-8:]))
+(tmp / "au/upgrade_mode").unlink()
+tab.write_text(tab_before) if tab_before is not None else tab.unlink()
+
 shutil.rmtree(tmp)
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

@@ -526,6 +526,81 @@ done
 """
 
 
+# after the upgrade: what upgrade mode leaves out. Runs as the Oracle owner, with the 19c home.
+_FINISH = _PER_CONTAINER + r"""
+[ ! -f "$AU_DIR/upgrade_mode" ] || die "the upgrade run is not finished: run the upgrade step first"
+running() { pgrep -f "^ora_pmon_${SID}\$" >/dev/null; }
+bounce_down() { running || return 0; printf 'shutdown immediate\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba" || true; }
+start_db() {  # through Oracle Restart when it knows the database, otherwise with sqlplus
+  if "$ORACLE_HOME/bin/srvctl" config database -db "$DBU" >/dev/null 2>&1; then "$ORACLE_HOME/bin/srvctl" start database -db "$DBU"
+  else printf 'whenever sqlerror exit failure\nstartup\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba"; fi
+}
+if ! running; then say "the database is down: starting it from the 19c home"; start_db || die "cannot start the database"; fi
+for c in $(containers); do
+  [ "$(inc "$c" "select count(*) from dba_registry where comp_id='CATPROC' and status='VALID' and version like '19.%';")" = 1 ] \
+    || die "$c is not upgraded and valid (or not open): run the upgrade step first. Nothing was changed."
+done
+say "PASS  every container is upgraded"
+
+say "===== parameter file ====="
+cur="$ORACLE_HOME/dbs/init$SID.ora"; tmpd="$AU_DIR/logs/$SID/temp"; new=""; changed=""
+if [ -f "$ORACLE_HOME/dbs/spfile$SID.ora" ]; then say "PASS  the 19c home has an spfile: not changed"
+elif [ ! -f "$cur" ] || cmp -s "$cur" "$tmpd/during_upgrade_pfile_$SID.ora"; then
+  # the pfile of the upgrade itself has settings that are meant only for the upgrade: do not keep it
+  for f in "$tmpd/after_upgrade_pfile_$SID.ora" "$OLD_HOME/dbs/init$SID.ora"; do [ -f "$f" ] && { new=$f; break; }; done
+  [ -n "$new" ] || { ls -l "$tmpd" "$OLD_HOME/dbs" || true; die "no parameter file to replace the upgrade pfile with; nothing was changed"; }
+  grep -qiE "compatible[[:space:]]*=[[:space:]]*'?12\.2" "$new" || die "$new does not keep compatible=12.2; nothing was changed"
+  say "replacing the upgrade pfile with $new. Differences (< upgrade pfile, > new):"
+  [ ! -f "$cur" ] || diff "$cur" "$new" || true
+  [ ! -f "$cur" ] || cp -p "$cur" "$cur.upgrade_time" || die "cannot save $cur"
+  cp "$new" "$cur" || die "cannot write $cur"
+  changed=1
+else say "PASS  $cur is not the upgrade pfile: not changed"
+fi
+
+say "===== network files ====="
+for f in tnsnames.ora sqlnet.ora; do
+  src="$OLD_HOME/network/admin/$f"; dst="$ORACLE_HOME/network/admin/$f"
+  if [ -s "$src" ] && [ ! -s "$dst" ]; then cp "$src" "$dst" && say "copied $f from the 12.2 home" || say "WARN  cannot copy $f"
+    ! grep -qF "$OLD_HOME" "$dst" || say "WARN  $dst still points into the 12.2 home: check it"
+  elif [ -s "$src" ] && ! cmp -s "$src" "$dst"; then say "WARN  $f differs from the 12.2 one and was not changed"
+  else say "PASS  $f"; fi
+done
+
+say "===== Oracle Restart ====="
+out=$("$ORACLE_HOME/bin/srvctl" config database -db "$DBU" 2>&1) || true
+case "$out" in
+  *PRCD-1229*) "$ORACLE_HOME/bin/srvctl" upgrade database -db "$DBU" -o "$ORACLE_HOME" || die "srvctl upgrade database failed"
+    say "PASS  registration moved to the 19c home"; changed=1 ;;
+  *"Oracle home: $ORACLE_HOME"*) say "PASS  already registered with the 19c home" ;;
+  *) printf '%s\n' "$out"; say "WARN  Oracle Restart does not show this database with the 19c home: it may not start after a reboot" ;;
+esac
+[ -n "$changed" ] || { "$ORACLE_HOME/bin/srvctl" status database -db "$DBU" 2>/dev/null | grep -q 'is running' || changed=1; }
+
+if [ -n "$changed" ]; then
+  say "===== restart ====="
+  bounce_down
+  if ! start_db; then
+    if [ -f "$cur.upgrade_time" ] && [ -n "$new" ]; then
+      bounce_down; cp "$cur" "$cur.failed"; cp "$cur.upgrade_time" "$cur"; start_db || true
+      die "the database did not start with $new (kept as $cur.failed); the previous pfile is back"
+    fi
+    die "the database did not start: read the alert log"
+  fi
+fi
+sq <<'SQL' || die "cannot open the PDBs"
+alter pluggable database all open;
+SQL
+sq <<'SQL' || true
+select status from v$instance;
+select name, open_mode, restricted from v$pdbs;
+select con_name, state from dba_pdb_saved_states;
+select name, value from v$parameter where name in ('compatible','spfile','job_queue_processes','open_links','cluster_database');
+SQL
+"$ORACLE_HOME/bin/srvctl" config database -db "$DBU" || true
+"""
+
+
 def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
     add("s11_au_analyze", "AutoUpgrade: analyze", "Upgrade",
         "Checks the database and writes a report. Fix every ERROR before deploy. If it reports JOB_QUEUE_PROCESSES, "
@@ -626,6 +701,22 @@ fi
          "An unfinished run in upgrade mode is continued in upgrade mode. If it keeps failing, tick 'from the beginning' on the Method page."),
         pre + _ora(body), confirm="This database will be upgraded to 19c." if not restart else
         "The database is restarted in upgrade mode and the whole upgrade runs again from the beginning.")
+    add("s12_finish", "Finish: parameter file, Oracle Restart and oratab", "Upgrade",
+        "Run after a successful upgrade. Replaces the upgrade-time pfile, copies missing network files, moves the Oracle Restart "
+        "registration and oratab to the 19c home, restarts the database and opens the PDBs. It changes only what is not done yet.",
+        au_pre + r"""
+[ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME: the upgrade is not done"
+CUR_HOME=$NEW_HOME
+""" + _ora(_FINISH) + r"""
+if grep -q "^$SID:$NEW_HOME:" /etc/oratab; then say "PASS  /etc/oratab already has the 19c home"
+else
+  cp -p /etc/oratab /etc/oratab.before_oub || die "cannot save /etc/oratab"
+  if grep -q "^$SID:" /etc/oratab; then sed -i "s|^$SID:[^:]*:|$SID:$NEW_HOME:|" /etc/oratab || die "cannot change /etc/oratab"
+  else echo "$SID:$NEW_HOME:N" >> /etc/oratab; fi
+  say "PASS  /etc/oratab changed (old copy: /etc/oratab.before_oub)"
+fi
+grep "^$SID:" /etc/oratab
+""", confirm="The parameter file, Oracle Restart and oratab are changed and the database is restarted.")
 
 
 def _dbua_steps(p: Project, add) -> None:
