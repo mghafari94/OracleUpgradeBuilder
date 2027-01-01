@@ -429,15 +429,21 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         v.addWidget(hint)
         form = QFormLayout()
-        self.files = {}
+        self.files, ru_widgets = {}, []
         for key, label, _required in plan_mod.FILES:
             edit = QLineEdit()
             edit.setReadOnly(True)
             row = QHBoxLayout()
             row.addWidget(edit)
-            row.addWidget(button("Browse...", lambda k=key: self._browse(k)))
+            browse = button("Browse...", lambda k=key: self._browse(k))
+            row.addWidget(browse)
+            if key == "combo_zip":
+                row.addWidget(button("Clear", edit.clear))
             form.addRow(label, row)
             self.files[key] = edit
+            if key in plan_mod.RU_FILES:
+                ru_widgets += [edit, browse]
+        self.files["combo_zip"].textChanged.connect(lambda text: [w.setEnabled(not text) for w in ru_widgets])
         v.addLayout(form)
         v.addStretch()
         return w

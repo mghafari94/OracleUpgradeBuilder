@@ -1,5 +1,7 @@
-job_queue_processes is saved, set to 0 for the upgrade and put back afterwards.
+One combo patch zip can now be given instead of the two Release Update files.
 
-- Primary: new step "Save job_queue_processes and set it to 0" before the upgrade, and "Put job_queue_processes back" after the application test.
-- Primary "Way back" also puts the saved value back.
-- Test copy: new optional step that puts the value back. open_links stays 0.
+- Files page: new field "Combo patch zip (OJVM + GI Release Update)" with a Clear button.
+- When it is filled, the Database and Grid Release Update fields are switched off; they are not asked for and not uploaded.
+- The combo zip is copied to the server once and used by both the Grid patch and the 19c software install.
+- Without a combo zip nothing changes.
+- The job_queue_processes step warns when the value it saved is already 0.

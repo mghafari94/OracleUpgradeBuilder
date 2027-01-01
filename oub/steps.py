@@ -17,6 +17,7 @@ from .shell import as_user, q
 # installer files: key, label, required
 FILES = (("db_zip", "19c database home (LINUX.X64_193000_db_home.zip)", True),
          ("opatch_zip", "Latest OPatch (p6880880_*.zip)", True),
+         ("combo_zip", "Combo patch zip (OJVM + GI Release Update): replaces the next two", False),
          ("db_ru_zip", "Database Release Update zip (19.21 or later)", True),
          ("gi_ru_zip", "Grid Infrastructure Release Update zip (same level)", True),
          ("autoupgrade_jar", "Latest autoupgrade.jar", True))
@@ -108,15 +109,22 @@ class Project:
                 "upg1.dictionary_stats_before=%s" % yn(self.opt_dict_stats)] + self.au_lines()
 
 
+# one combo patch zip holds both Release Updates: when it is chosen, these two are neither asked for nor uploaded
+RU_FILES = ("db_ru_zip", "gi_ru_zip")
+
+
 def wrong_files(files: dict) -> list:
     """An installation image chosen where a Release Update is wanted."""
     return ["%s: %s is an installation image, not a Release Update" % (key, Path(files[key].replace("\\", "/")).name)
-            for key in ("db_ru_zip", "gi_ru_zip")
+            for key in (("combo_zip",) if files.get("combo_zip") else RU_FILES)
             if re.search(r"(?i)linux\.x64_\d+_\w*home[^/\\]*\.zip$", files.get(key, ""))]
 
 
 def needed_files(p: "Project"):
-    return [f for f in FILES if p.method == "autoupgrade" or f[0] != "autoupgrade_jar"]
+    combo = bool(p.files.get("combo_zip"))
+    unused = RU_FILES if combo else ("combo_zip",)
+    return [(key, label, required or key == "combo_zip") for key, label, required in FILES
+            if key not in unused and (p.method == "autoupgrade" or key != "autoupgrade_jar")]
 
 
 # config keys the program writes itself
@@ -1012,7 +1020,9 @@ def _jobs_off_script() -> str:
             '  v=$(' + _ora('sqv "%s"\n' % _JOBS_NOW).rstrip() + '\n) || die "cannot read job_queue_processes; nothing was changed"\n'
             """  printf '%s\\n' "$v" | grep -qE '^[0-9]+$' || die "cannot read job_queue_processes (got: $v); nothing was changed"\n"""
             """  printf 'JOB_QUEUE_PROCESSES_OLD=%s\\n' "$v" > "$F"\n"""
-            'fi\nsay "saved value:"; cat "$F"\n' + _ora(r"""
+            'fi\nsay "saved value:"; cat "$F"\n'
+            'grep -q "=0$" "$F" && say "WARN  the saved value is 0, so 0 is what will be put back. If it was set to 0 by hand before this step, '
+            'write the real value into $F now."\n' + _ora(r"""
 sq <<'SQL'
 alter system set job_queue_processes=0 scope=both;
 select name, value from v$parameter where name='job_queue_processes';
@@ -1214,6 +1224,7 @@ if command -v chronyd >/dev/null && [ -n "$NTP_SERVER" ]; then
   if [ -n "$off" ] && awk -v o="$off" 'BEGIN{exit !(o<0?-o<5:o<5)}'; then echo "OUB-DONE s05_clock offset $off s"; else say "clock offset: ${off:-NTP server did not answer}"; fi
 elif chronyc tracking 2>/dev/null | grep -qE '^Leap status +: +Normal'; then echo "OUB-DONE s05_clock chrony is synchronised"
 else say "clock: not synchronised by chrony. Enter an NTP server, or set the time by hand and run the clock step"; fi
+[ -n "$GI_OK" ] && [ -n "$DB_OK" ] && echo "OUB-NOFILE combo_zip"
 JAR_OK=""; ls "$STAGE_DIR"/autoupgrade_jar/*.jar >/dev/null 2>&1 && { JAR_OK=1; echo "OUB-NOFILE autoupgrade_jar"; }
 [ -n "$GI_OK" ] && [ -n "$DB_OK" ] && { @@JARTEST@@; } && echo "OUB-DONE s04_upload nothing left to copy"
 true
@@ -1358,7 +1369,7 @@ sleep 60
         "and runs opatchauto -analyze. "
         "Nothing is patched yet. On failure read the opatchauto log named in the output.",
         PATCH_FUNCS + r"""
-GRU="$STAGE_DIR/gi_ru_zip"; OPZ="$STAGE_DIR/opatch_zip"
+GRU="$STAGE_DIR/@@GRID_RU@@"; OPZ="$STAGE_DIR/opatch_zip"
 ls "$GRU"/*.zip >/dev/null 2>&1 || die "Grid RU zip is not uploaded"
 rm -rf "$STAGE_DIR/gi_ru"; mkdir -p "$STAGE_DIR/gi_ru"; chown "$GRID_USER" "$STAGE_DIR/gi_ru"
 run runuser -u "$GRID_USER" -- unzip -q -o "$(ls "$GRU"/*.zip | head -1)" -d "$STAGE_DIR/gi_ru"
@@ -1371,7 +1382,7 @@ run unzip -q -o "$(ls "$OPZ"/*.zip | head -1)" -d "$GRID_HOME"
 run chown -R "$GRID_USER:$(stat -c %G "$GRID_HOME/bin")" "$GRID_HOME/OPatch"
 cd "$STAGE_DIR/gi_ru" || die "cannot enter $STAGE_DIR/gi_ru"  # opatchauto refuses to run from /root or /
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME" -analyze
-""")
+""".replace("@@GRID_RU@@", "combo_zip" if p.files.get("combo_zip") else "gi_ru_zip"))
 
     add("s07_gi_apply", "Grid patch: apply the Release Update", "Software",
         "opatchauto stops Grid and the database, patches the Grid home and starts them again. Takes a long time. "
@@ -1406,7 +1417,7 @@ else run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_zip/*.zip |
 need_opatch "$(ls "$STAGE_DIR"/opatch_zip/*.zip | head -1)"
 run rm -rf "$NEW_HOME/OPatch"
 run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/opatch_zip/*.zip | head -1)" -d "$NEW_HOME"
-run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/db_ru_zip/*.zip | head -1)" -d "$STAGE_DIR/db_ru"
+run runuser -u "$ORA_USER" -- unzip -q -o "$(ls "$STAGE_DIR"/@@DB_RU@@/*.zip | head -1)" -d "$STAGE_DIR/db_ru"
 if ! RU=$(one_patch "$STAGE_DIR/db_ru" 'Database Release Update'); then
   find "$STAGE_DIR/db_ru" -path '*/etc/config/inventory.xml' -exec grep -HiE 'patch_description|Release Update' {} + | head -20
   die "cannot pick the Database Release Update inside this zip; nothing was installed"
@@ -1445,7 +1456,7 @@ cd /tmp; runuser -u "$ORA_USER" -- env CV_ASSUME_DISTID=OEL7.6 "$NEW_HOME/runIns
 [ "$rc" = 0 ] || [ "$rc" = 6 ] || die "runInstaller ended with code $rc"
 run "$NEW_HOME/root.sh"
 run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME"
-""")
+""".replace("@@DB_RU@@", "combo_zip" if p.files.get("combo_zip") else "db_ru_zip"))
 
     cfg = _au_cfg(p)
     au_pre = _AU_PRE
