@@ -85,3 +85,7 @@ The last step of each plan removes the old home after checking that nothing uses
 ## Time zone and compatible
 
 The time zone step upgrades CDB$ROOT and each PDB. The compatible step drops guaranteed restore points and sets compatible=19.0.0: run it on every standby before the primary. There is no way back to 12.2 afterwards.
+
+## Invalid objects
+
+The list of invalid objects is saved while the database is on 12.2 (in the AutoUpgrade directory, `oub_<project>/`). Validate recompiles and shows only the new ones.

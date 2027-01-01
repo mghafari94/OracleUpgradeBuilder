@@ -724,7 +724,7 @@ def _au_steps(p: Project, add, au_pre: str, cfg: str) -> None:
     add("s11_au_analyze", "AutoUpgrade: analyze", "Upgrade",
         "Checks the database and writes a report. Fix every ERROR before deploy. If it reports JOB_QUEUE_PROCESSES, "
         "decide whether to raise it for the upgrade; jobs will then be able to run.",
-        au_pre + _ora(cfg + r"""
+        au_pre + _ora(pri.INVALID_FUNCS + "save_invalid\n" + cfg + r"""
 @@R@@
 fra_check warn
 rc=0; "$JAVA" -jar "$JAR" -config "$AU_DIR/${SID}.cfg" -mode analyze -noconsole || rc=$?
@@ -818,7 +818,7 @@ fi
          "In snapshot mode it refuses to start without a guaranteed restore point. This takes long; closing the application does "
          "not stop it. On failure read the AutoUpgrade logs on the Logs page, fix the cause and run the step again: AutoUpgrade resumes. "
          "An unfinished run in upgrade mode is continued in upgrade mode. If it keeps failing, tick 'from the beginning' on the Method page."),
-        pre + _ora(body), confirm="This database will be upgraded to 19c." if not restart else
+        pre + _ora(pri.INVALID_FUNCS + "save_invalid\n" + body), confirm="This database will be upgraded to 19c." if not restart else
         "The database is restarted in upgrade mode and the whole upgrade runs again from the beginning.")
     add("s12_finish", "Finish: parameter file, Oracle Restart and oratab", "Upgrade",
         "Run after a successful upgrade. A PDB that was left on 12.2 is upgraded first. Then it replaces the upgrade-time pfile, copies missing network files, moves the Oracle Restart "
@@ -844,7 +844,7 @@ def _dbua_steps(p: Project, add) -> None:
     add("s11_dbua_prereq", "DBUA: prerequisite checks", "Upgrade",
         "dbua -silent -executePreReqs. Fix every error it reports before the upgrade. Logs: cfgtoollogs/dbua on the "
         "Server logs page.",
-        _ora(r"""
+        _ora(pri.INVALID_FUNCS + "save_invalid\n" + r"""
 @@R@@
 fra_check warn
 "$NEW_HOME/bin/dbua" -silent -executePreReqs -sid "$SID" -oracleHome "$OLD_HOME" || die "DBUA prerequisite checks failed"
@@ -858,7 +858,7 @@ fra_check warn
         "Runs DBUA in silent mode. It does not start when the recovery area has less than %d GB free. " % FRA_MIN_GB +
         "In snapshot mode it refuses to start without the restore point. This takes long; "
         "closing the application does not stop it. On failure read the DBUA logs before doing anything else.",
-        _ora(r"""
+        _ora(pri.INVALID_FUNCS + "save_invalid\n" + r"""
 @@R@@
 @@G@@
 grep -q "^$SID:$OLD_HOME:" /etc/oratab || [ "$CUR_HOME" = "$NEW_HOME" ] || die "/etc/oratab needs the line $SID:$OLD_HOME:N"
@@ -936,8 +936,8 @@ def _primary_before(add) -> None:
 
 def _primary_after(add) -> None:
     add("s13_validate", "Validate the upgraded database", "Test",
-        "Components, SQL patches, PDB state and invalid objects. All components should be VALID (or OPTION OFF).",
-        _ora(_VALIDATE), repeatable=True)
+        "Components, SQL patches and PDB state. All components should be VALID (or OPTION OFF). Then recompiles and lists only the objects that became invalid compared with the list saved on 12.2.",
+        _AU_PRE + _ora(_VALIDATE + pri.INVALID_FUNCS + pri.INVALID_COMPARE), repeatable=True)
     add("s14_fra", "Watch FRA space", "Test", "Flashback logs and archived logs grow while the restore point exists. "
         "If the recovery area fills up, the database stops. Run often.", _ora(_FRA_WATCH), repeatable=True)
     add("s15_app_test", "Application test", "Test",
@@ -1397,12 +1397,17 @@ SQL
     else:
         _au_steps(p, add, au_pre, cfg)
 
+    add("s11_invalid_primary", "Read the 12.2 invalid objects from the primary (if none were saved)", "Upgrade",
+        "Only for a database that was upgraded before the application saved that list. Reads it from the primary, which is "
+        "still on 12.2, through its TNS alias. It changes nothing on the primary.",
+        _AU_PRE + _ora(pri.INVALID_FUNCS + pri.INVALID_FROM_PRIMARY.replace("@@PRIMARY@@", q(p.primary_hostname.lower()))),
+        needs_password=True, repeatable=True)
     _timezone_step(add)
     if p.standby_mode == "failover":
         _compatible_step(add, "failover")
     add("s13_validate", "Validate the upgraded database", "Test",
-        "Components, SQL patches, PDB state and invalid objects. All components should be VALID (or OPTION OFF).",
-        _ora(_VALIDATE), repeatable=True)
+        "Components, SQL patches and PDB state. All components should be VALID (or OPTION OFF). Then recompiles and lists only the objects that became invalid compared with the list saved on 12.2.",
+        _AU_PRE + _ora(_VALIDATE + pri.INVALID_FUNCS + pri.INVALID_COMPARE), repeatable=True)
 
     add("s14_fra", "Watch FRA space during the test", "Test",
         "Flashback logs grow while the application is tested. If the FRA fills up, the database stops. Run often.",

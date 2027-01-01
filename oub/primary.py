@@ -482,3 +482,70 @@ done
 o=$(sqv "select value from v\$parameter where name='optimizer_features_enable';")
 case "$o" in 19.*) say "PASS  optimizer_features_enable=$o" ;; *) say "WARN  optimizer_features_enable=$o: the optimizer still behaves like that release. Set it to the 19c value before an application test if you want 19c plans" ;; esac
 """
+
+# ---- invalid objects: the list taken on 12.2 before the upgrade is compared with the list afterwards
+INVALID_FUNCS = r"""
+INV="$AU_DIR/oub_$NAME"
+inv_sql() { { printf 'whenever sqlerror exit failure\nset pages 0 lines 500 feedback off heading off trimspool on define off\n'; cat; printf '\nexit\n'; }; }
+INV_Q="select c.name||'|'||o.owner||'|'||o.object_type||'|'||o.object_name from cdb_objects o join v\$containers c on c.con_id=o.con_id where o.status='INVALID';"
+inv_list() { printf '%s\n' "$INV_Q" | inv_sql | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba > "$1.tmp" || { cat "$1.tmp"; rm -f "$1.tmp"; return 1; }
+  grep -v '^[[:space:]]*$' "$1.tmp" | sed 's/[[:space:]]*$//' | LC_ALL=C sort > "$1"; rm -f "$1.tmp"; }
+closed_pdbs() { sqv "select listagg(name,',') within group (order by name) from v\$pdbs where open_mode='MOUNTED';" || true; }
+save_invalid() {  # only while the database is still on 12.2: afterwards the saved list is kept as it is
+  [ "$(sqv 'select version from v$instance;' | cut -d. -f1)" = 12 ] || return 0
+  case "$(sqv 'select open_mode from v$database;')" in "READ WRITE"|"READ ONLY"*) ;; *) say "WARN  the database is not open: the list of invalid objects was not saved"; return 0 ;; esac
+  mkdir -p "$INV" && inv_list "$INV/invalid_before.txt" || { say "WARN  the list of invalid objects could not be saved"; return 0; }
+  say "saved $(wc -l < "$INV/invalid_before.txt") invalid object(s) of 12.2 to $INV/invalid_before.txt"
+  m=$(closed_pdbs); [ -z "$m" ] || say "WARN  closed PDBs are not in that list: $m"
+}
+"""
+
+# the saved list from the primary, which is still on 12.2 (for a database that was upgraded without one)
+INVALID_FROM_PRIMARY = r"""
+[ -n "$OUB_SYS_PW" ] || die "enter the SYS password"
+alias=@@PRIMARY@@
+on_primary() { { printf 'connect sys/"%s"@%s as sysdba\n' "$OUB_SYS_PW" "$alias"; cat; } | "$ORACLE_HOME/bin/sqlplus" -L -s /nolog; }
+who=$(printf "select 'ID='||d.name||','||d.database_role||','||i.version from v\$database d, v\$instance i;\n" | inv_sql | on_primary) || true
+line=$(printf '%s\n' "$who" | grep '^ID=' | tail -1)
+[ -n "$line" ] || { printf '%s\n' "$who"; die "cannot connect to '$alias' (a tnsnames alias of the primary is needed in $ORACLE_HOME/network/admin)"; }
+IFS=, read -r name rl ver <<<"${line#ID=}"
+[ "$name" = "$(sqv 'select name from v$database;')" ] && [ "$rl" = PRIMARY ] && [ "${ver%%.*}" = 12 ] || die "'$alias' is $name, $rl, $ver: expected the 12.2 primary of this database"
+mkdir -p "$INV" || die "cannot create $INV"
+[ ! -f "$INV/invalid_before.txt" ] || cp -p "$INV/invalid_before.txt" "$INV/invalid_before.txt.old"
+out=$(printf '%s\n' "$INV_Q" | inv_sql | on_primary) || { printf '%s\n' "$out"; die "cannot read the objects of the primary"; }
+printf '%s\n' "$out" | grep -E '^[^|]+\|[^|]+\|[^|]+\|' | sed 's/[[:space:]]*$//' | LC_ALL=C sort > "$INV/invalid_before.txt" || true
+say "PASS  saved $(wc -l < "$INV/invalid_before.txt") invalid object(s) of the primary to $INV/invalid_before.txt"
+say "NOTE  this is the primary as it is now, not the moment this copy left it"
+"""
+
+INVALID_COMPARE = r"""
+say "===== invalid objects: recompile, then compare with 12.2 ====="
+cons=$(printf "set pages 0 feedback off\nselect name from v\$containers where open_mode='READ WRITE' or con_id=1 order by con_id;\nexit\n" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba | sed 's/[[:space:]]*$//' | grep -v '^$')
+for c in $cons; do   # one after the other, without jobs: job_queue_processes may be 0 here
+  printf 'whenever sqlerror exit failure\nalter session set container="%s";\nexec utl_recomp.recomp_serial()\nexit\n' "$c" | "$ORACLE_HOME/bin/sqlplus" -L -s / as sysdba >/dev/null || say "WARN  recompile failed in $c"
+done
+mkdir -p "$INV" && inv_list "$INV/invalid_after.txt" || die "cannot list the invalid objects"
+say "invalid now: $(wc -l < "$INV/invalid_after.txt")"
+m=$(closed_pdbs); [ -z "$m" ] || say "WARN  closed PDBs are not checked: $m"
+if [ ! -f "$INV/invalid_before.txt" ]; then
+  say "WARN  no list from 12.2 was saved, so nothing can be compared. Current invalid objects by owner and type:"
+  awk -F'|' '{n[$1" "$2" "$3]++} END {for (k in n) print "  " k ": " n[k]}' "$INV/invalid_after.txt" | sort
+else
+  LC_ALL=C comm -13 "$INV/invalid_before.txt" "$INV/invalid_after.txt" > "$INV/invalid_new.txt"
+  new=$(wc -l < "$INV/invalid_new.txt")
+  say "invalid before the upgrade (12.2): $(wc -l < "$INV/invalid_before.txt")"
+  say "invalid before and now valid or gone: $(LC_ALL=C comm -23 "$INV/invalid_before.txt" "$INV/invalid_after.txt" | wc -l)"
+  say "invalid before and still invalid: $(LC_ALL=C comm -12 "$INV/invalid_before.txt" "$INV/invalid_after.txt" | wc -l)"
+  if [ "$new" = 0 ]; then say "PASS  no object became invalid with the upgrade"
+  else
+    say "WARN  $new object(s) became invalid with the upgrade (container|owner|type|name), full list in $INV/invalid_new.txt"
+    head -200 "$INV/invalid_new.txt"
+    say "----- first compile error of each (code that has one) -----"
+    head -50 "$INV/invalid_new.txt" | while IFS='|' read -r c o t n; do
+      e=$(sqv "select substr(replace(text,chr(10),' '),1,200) from cdb_errors e join v\$containers v on v.con_id=e.con_id where v.name='$c' and e.owner='$o' and e.type='$t' and e.name='${n//\'/\'\'}' order by sequence fetch first 1 rows only;") || true
+      [ -z "$e" ] || say "$c $o.$n: $e"
+    done
+    [ "$(sqv "select value from v\$parameter where name='open_links';")" != 0 ] || say "NOTE  open_links=0 on this database: code that uses a database link cannot compile here"
+  fi
+fi
+"""
