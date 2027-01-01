@@ -28,12 +28,20 @@ APP_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / APP
 NAV = (("Home", "home"), ("1  Server", "server"), ("2  Files", "files"), ("3  Method", "database"),
        ("4  Upgrade", "build"), ("5  Server logs", "monitor"),
        ("6  Components", "check"))
-FIELDS = (("address", "Server address (standby)"), ("hostname", "Standby host name"),
-          ("primary_hostname", "Primary host name (refused)"), ("sid", "ORACLE_SID"),
+FIELDS = (("address", "Server address"), ("hostname", "Host name of this server"),
+          ("primary_hostname", "Primary host name"), ("sid", "ORACLE_SID"),
           ("db_unique_name", "DB unique name"), ("connect_id", "TNS alias for DGMGRL"), ("ntp_server", "NTP server"),
           ("old_home", "12.2 home"), ("new_home", "19c home (new)"), ("grid_home", "Grid home"),
           ("stage_dir", "Staging folder on server"), ("au_dir", "AutoUpgrade folder"), ("name", "Project name"))
 MARK = {"": "○", "done": "✔", "failed": "✖", "running": "▶"}
+
+
+GRP_NOTES = {
+    "snapshot": "The snapshot standby keeps its own guaranteed restore point whatever you choose here. It is the way back, "
+                "so the upgrade step refuses to run without it.",
+    "primary": "PRODUCTION. The plan creates its own guaranteed restore point as the way back and the upgrade step refuses "
+               "to run without it. Set the host name of this server to the primary.",
+}
 
 
 def button(text, slot, primary=False):
@@ -154,7 +162,7 @@ class MainWindow(QMainWindow):
         names = QVBoxLayout()
         title = QLabel("Oracle Upgrade Builder v%s" % __version__)
         title.setObjectName("title")
-        sub = QLabel("Test upgrade 12.2 to 19c on a Data Guard standby")
+        sub = QLabel("Upgrade 12.2 to 19c with Data Guard")
         sub.setObjectName("subtitle")
         names.addWidget(title)
         names.addWidget(sub)
@@ -240,7 +248,7 @@ class MainWindow(QMainWindow):
         w, v = self._page("Upgrade 12.2 to 19c, step by step")
         grid = QGridLayout()
         for n, (page, title, icon, text, colour) in enumerate((
-                (1, "Server", "server", "Standby address, homes and names", "t1"),
+                (1, "Server", "server", "Server address, homes and names", "t1"),
                 (2, "Files", "files", "19c home, OPatch, RUs, autoupgrade.jar", "t2"),
                 (3, "Method", "database", "Snapshot or fail over, AutoUpgrade or DBUA", "t4"),
                 (4, "Upgrade", "build", "Run the steps and follow their logs", "t3"),
@@ -457,9 +465,11 @@ class MainWindow(QMainWindow):
         w, v = self._page("Upgrade method and options")
         self.method = TileGroup("t1", "database", (("autoupgrade", "AutoUpgrade", "Oracle's preferred tool"),
                                                    ("dbua", "DBUA (silent)", "Upgrade Assistant without a screen")))
-        v.addWidget(QLabel("How the standby is used:"))
+        v.addWidget(QLabel("What this server is:"))
         self.standby_mode = TileGroup("t2", "database", (("snapshot", "Snapshot standby", "Test, then return to 12.2"),
-                                                         ("failover", "Fail over", "Independent database, no return")))
+                                                         ("failover", "Fail over", "Independent database, no return"),
+                                                         ("primary", "Primary", "Upgrade production"),
+                                                         ("redo", "Standby after primary", "Follow by redo apply")))
         v.addWidget(self.standby_mode)
         self.fo_grp = QCheckBox("Restore point before the failover (uses FRA space)")
         v.addWidget(self.fo_grp)
@@ -476,8 +486,7 @@ class MainWindow(QMainWindow):
                           ("opt_au_restart", "Upgrade again from the beginning, after a failed upgrade (AutoUpgrade)")):
             self.opts[key] = QCheckBox(text)
             v.addWidget(self.opts[key])
-        self.grp_note = note = QLabel("The snapshot standby keeps its own guaranteed restore point whatever you choose here. It is the "
-                      "way back, so the upgrade step refuses to run without it.")
+        self.grp_note = note = QLabel(GRP_NOTES["snapshot"])
         note.setObjectName("warn_box")
         note.setWordWrap(True)
         v.addWidget(note)
@@ -497,10 +506,13 @@ class MainWindow(QMainWindow):
 
     def _method_changed(self):
         au = self.method.currentData() == "autoupgrade"
-        failover = self.standby_mode.currentData() == "failover"
+        mode = self.standby_mode.currentData()
+        failover = mode == "failover"
         self.fo_grp.setVisible(failover)
         self.fo_broker.setVisible(failover)
-        self.grp_note.setVisible(not failover)
+        self.grp_note.setVisible(mode in ("snapshot", "primary"))
+        self.grp_note.setText(GRP_NOTES.get(mode, GRP_NOTES["snapshot"]))
+        self.stop_ship.setEnabled(mode == "snapshot")
         for x in (self.opts["opt_dict_stats"], self.opts["opt_drop_grp"], self.opts["opt_au_restart"], self.au_extra_label, self.au_extra):
             x.setVisible(au)
 
@@ -662,7 +674,7 @@ class MainWindow(QMainWindow):
                 return
         if s.confirm:
             text, ok = QInputDialog.getText(self, "Confirm: " + s.title,
-                                            "%s\n\nType the standby host name (%s) to run it:" % (s.confirm, self.project.hostname))
+                                            "%s\n\nType the host name of this server (%s) to run it:" % (s.confirm, self.project.hostname))
             if not ok or text.strip() != self.project.hostname:
                 return
         if s.needs_password and not self.pw_sys.text():

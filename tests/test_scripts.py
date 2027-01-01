@@ -560,6 +560,53 @@ check("finish refused while the upgrade is unfinished", "not finished" in "\n".j
 (tmp / "au/upgrade_mode").unlink()
 tab.write_text(tab_before) if tab_before is not None else tab.unlink()
 
+# ------------------------------------------------------------- primary and follower standby
+from oub import primary as pri
+for mode in ("primary", "redo"):
+    for method in ("autoupgrade", "dbua"):
+        pp = replace(proj, standby_mode=mode, method=method)
+        for s in steps.plan(pp):
+            if s.script:
+                r = subprocess.run(["bash", "-n"], input=s.script, capture_output=True, text=True)
+                check("%s %s %s has valid syntax" % (mode, method, s.id), r.returncode == 0, r.stderr)
+ids = [s.id for s in steps.plan(replace(proj, standby_mode="primary"))]
+check("primary plan: no clock, isolate, snapshot or failover step", not {"s05_clock", "s09_isolate", "s10_snapshot", "s10_failover"} & set(ids), str(ids))
+check("primary plan: defer and restore point come before the upgrade", ids.index("p10_defer") < ids.index("p11_grp") < ids.index("s12_au_deploy"), str(ids))
+check("primary mode allows the host entered as primary", not replace(proj, standby_mode="primary", hostname=host, primary_hostname=host).problems())
+err = run(replace(proj, standby_mode="primary", hostname="otherhost"), "p11_grp")
+check("primary mode still refuses a wrong host", "expects otherhost" in err, err)
+err = run(replace(proj, standby_mode="redo", primary_hostname=host, hostname="x"), "r10_switch")
+check("the follower step refuses the primary", "PRIMARY" in err, err)
+
+# redo shipping: the old settings are saved once, then every destination is deferred
+(state / "role").write_text("PRIMARY")
+ps = """in=$(cat); d=%s
+echo "$in" >> $d/psql
+case "$in" in
+ *"log_archive_dest_state_'||"*|*STATE_*) echo STATE_2=enable ;;
+ *"defer scope"*) : > $d/deferred ;;
+ *"name='log_archive_dest_state_2'"*) [ -f $d/deferred ] && echo defer || echo enable ;;
+ *"name='dg_broker_start'"*) echo FALSE ;;
+ *"regexp_like(name"*) echo log_archive_dest_2 ;;
+ *database_role*) echo PRIMARY ;;
+ *"count(*)"*) echo 0 ;;
+esac
+""" % state
+stub(Path(proj.old_home) / "bin/sqlplus", ps)
+subprocess.run(["chown", "-R", user, str(tmp)], check=True)
+dg_file = Path("/var/lib/oub/%s/dg_before.env" % proj.name)
+had = dg_file.read_text() if dg_file.exists() else None
+dg_file.unlink(missing_ok=True)
+err = run(replace(proj, standby_mode="primary"), "p10_defer")
+saved = dg_file.read_text() if dg_file.exists() else ""
+check("old Data Guard settings saved and the destination deferred", err == "" and "STATE_2=enable" in saved and "BROKER=FALSE" in saved and (state / "deferred").exists(), err + saved + "\n".join(log[-15:]))
+err = run(replace(proj, standby_mode="primary"), "p10_defer")
+check("a second run keeps the saved settings", dg_file.read_text() == saved, dg_file.read_text())
+if had is None:
+    dg_file.unlink(missing_ok=True)
+else:
+    dg_file.write_text(had)
+
 shutil.rmtree(tmp)
 # components page: what may be removed
 from oub import components as comp
@@ -579,6 +626,7 @@ for bad in (["XDB"], ["OWM", "JAVAVM"], []):
 for name, text in (("detect", comp.detect_script(proj)), ("remove", comp.remove_script(proj, ["CONTEXT", "OWM"]))):
     r = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
     check("%s script has valid syntax" % name, r.returncode == 0, r.stderr)
+
 
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

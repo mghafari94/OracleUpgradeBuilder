@@ -1,7 +1,7 @@
 # Oracle Upgrade Builder
 
-Windows application for a **test** upgrade of Oracle 12.2 (CDB) to 19c on a Data Guard physical standby
-(Oracle Restart, ASM), over SSH as root.
+Windows application to upgrade Oracle 12.2 (CDB, single instance, Oracle Restart, ASM) with Data Guard to 19c,
+over SSH as root: a test on a standby, the primary itself, and the standbys that follow it.
 
 ## Download
 
@@ -53,7 +53,14 @@ Software unzipped in the 19c home but not installed is used as it is.
   upgraded. The primary stays in production. There is no return: the standby has to be built again. A restore point
   before the failover is optional. This path has only been run against stub Oracle programs.
 
-The program does not upgrade the production primary.
+- **Primary**: go / no-go checks (recent RMAN backup, no gap on the standbys), stop redo shipping, guaranteed restore
+  point, upgrade, finish, validate. Way back: flashback to the restore point and open on 12.2.
+- **Standby after primary**: connect to each standby, move it to the 19c home and let redo apply bring it to 19c.
+  Then run "Start redo shipping again" with the primary.
+
+The primary plan has **never run against a real 12.2 primary with standbys**. Its restore point and flashback SQL ran on a
+single 21c database (same home); the Oracle Restart, ASM, Data Guard and standby parts ran against stubs or not at all.
+Rehearse it on a copy before production.
 
 ## Restore points
 

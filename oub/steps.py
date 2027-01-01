@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
+from . import primary as pri
 from .shell import as_user, q
 
 # installer files: key, label, required
@@ -71,13 +72,13 @@ class Project:
                              ("SID", self.sid), ("DB unique name", self.db_unique_name), ("TNS alias", self.connect_id)):
             if not re.fullmatch(r"[A-Za-z0-9_\-.$#]+", value):
                 out.append("%s is empty or has invalid characters." % label)
-        if self.hostname.lower() == self.primary_hostname.lower():
+        if self.standby_mode != "primary" and self.hostname.lower() == self.primary_hostname.lower():
             out.append("The standby host name must differ from the primary host name.")
         for label, value in (("12.2 home", self.old_home), ("19c home", self.new_home), ("Grid home", self.grid_home),
                              ("Stage folder", self.stage_dir), ("AutoUpgrade folder", self.au_dir)):
             if not re.fullmatch(r"/[A-Za-z0-9_\-./]+", value) or value.count("/") < 2:
                 out.append("%s must be a full path." % label)
-        if self.standby_mode not in ("snapshot", "failover"):
+        if self.standby_mode not in ("snapshot", "failover", "primary", "redo"):
             out.append("Unknown standby mode.")
         if self.method not in ("autoupgrade", "dbua"):
             out.append("Unknown upgrade method.")
@@ -191,8 +192,7 @@ def _head(p: Project) -> str:
     out += r"""
 ORIG=/var/lib/oub/$NAME/originals.env
 H=$(hostname -s)
-[ "${H,,}" = "${PRIMARY_HOSTNAME,,}" ] && die "this is the PRIMARY server ($H). Nothing was done."
-[ "${H,,}" = "${HOSTNAME,,}" ] || die "host name is $H but the project expects $HOSTNAME. Nothing was done."
+@@REFUSE@@[ "${H,,}" = "${HOSTNAME,,}" ] || die "host name is $H but the project expects $HOSTNAME. Nothing was done."
 [ -x "$OLD_HOME/bin/oracle" ] || die "no 12.2 home at $OLD_HOME"
 [ -x "$GRID_HOME/bin/crsctl" ] || die "no Grid home at $GRID_HOME"
 ORA_USER=$(stat -c %U "$OLD_HOME/bin/oracle")
@@ -205,7 +205,8 @@ if [ -z "$CUR_HOME" ]; then CUR_HOME=$(awk -F: -v s="$SID" '$1==s {print $2; exi
 CUR_HOME=${CUR_HOME:-$OLD_HOME}
 say "host=$H sid=$SID home=$CUR_HOME oracle_user=$ORA_USER grid_user=$GRID_USER"
 """
-    return out
+    refuse = '[ "${H,,}" = "${PRIMARY_HOSTNAME,,}" ] && die "this is the PRIMARY server ($H). Nothing was done."\n'
+    return out.replace("@@REFUSE@@", "" if p.standby_mode == "primary" else refuse)
 
 
 FRA_MIN_GB = 100   # free room in the recovery area that an upgrade needs before it starts
@@ -265,12 +266,16 @@ dg() { { printf 'connect sys/"%s"@%s\n' "$OUB_SYS_PW" "$CONNECT_ID"; printf '%s\
 
 def _ready(p: Project) -> str:
     """Shell lines that stop unless this database is the one that may be upgraded."""
+    if p.standby_mode == "primary":
+        return pri.READY
     if p.standby_mode == "failover":
         return '[ "$(role)" = PRIMARY ] && detached || die "run the failover step first: only the detached copy is upgraded"'
     return 'r=$(role); [ "$r" = "SNAPSHOT STANDBY" ] || die "role is \'$r\', expected SNAPSHOT STANDBY"'
 
 
 def _need_grp(p: Project) -> str:
+    if p.standby_mode == "primary":
+        return pri.HAS_GRP
     if p.standby_mode == "failover":
         return ""
     return ('[ "$(sqv "select count(*) from v\\$restore_point where guarantee_flashback_database=\'YES\';")" -ge 1 ] '
@@ -528,52 +533,14 @@ done
 
 # after the upgrade: what upgrade mode leaves out. Runs as the Oracle owner, with the 19c home.
 # Runs as root before the finish script, which then restarts the database through Oracle Restart.
-_RESTART_AS_ROOT = r"""
-asu() { local u=$1; shift; runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" ORACLE_HOME="$NEW_HOME" ORACLE_SID="$SID" "$@" </dev/null 2>&1; }
-srv() { local u=$1; shift; asu "$u" "$NEW_HOME/bin/srvctl" "$@"; }
-conf() { srv "$ORA_USER" config database -db "$DB_UNIQUE_NAME" || true; }   # srvctl fails with PRCD-1229, the text is what counts
-moved() { conf | grep -F "Oracle home: $NEW_HOME" >/dev/null; }
-known() { conf | grep -E 'PRCD-1229|Oracle home:' >/dev/null; }
+_RESTART_AS_ROOT = pri.REGISTRY_FUNCS + r"""
+known() { conf "$NEW_HOME" | grep -E 'PRCD-1229|Oracle home:' >/dev/null; }
 left=""
 if [ -f "$AU_DIR/upgrade_mode" ] || [ ! -x "$NEW_HOME/bin/srvctl" ] || ! known; then :   # the finish script reports these
-elif ! moved; then
+elif ! registered_at "$NEW_HOME"; then
   say "===== Oracle Restart registration ====="
-  say "srvctl upgrade database as $ORA_USER"
-  srv "$ORA_USER" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
-  if ! moved; then
-    say "trying with root"
-    res="ora.$(printf '%s' "$DB_UNIQUE_NAME" | tr 'A-Z' 'a-z').db"
-    crs="$GRID_HOME/bin/crsctl"
-    info=$("$crs" stat res "$res" -p 2>&1) || true
-    printf '%s\n' "$info" | grep -E '^(NAME|ACL|ORACLE_HOME|TYPE_VERSION|SPFILE|PWFILE|START_OPTIONS)=' || printf '%s\n' "$info"
-    acl=$(printf '%s\n' "$info" | grep -m1 '^ACL=' || true); acl=${acl#ACL=}
-    owner=$(printf '%s' "$acl" | sed -n 's/^owner:\([^:]*\):.*/\1/p')
-    say "resource $res is owned by '${owner:-unknown}', database software by '$ORA_USER', Grid by '$GRID_USER'"
-    tried=" $ORA_USER "
-    for u in "$owner" "$GRID_USER"; do
-      case "$tried" in *" $u "*) continue ;; esac
-      [ -n "$u" ] && [ "$u" != root ] || continue
-      tried="$tried$u "
-      say "srvctl upgrade database as $u"
-      srv "$u" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
-      moved && break
-    done
-    if ! moved; then
-      before=$(printf '%s' "$acl" | tr ',' '\n' | grep -m1 "^user:$ORA_USER:" || true)
-      say "giving $ORA_USER rights on $res for this one change (ACL before: $acl)"
-      unsup=""
-      if ! "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx"; then
-        say "WARN  crsctl refused: repeating with -unsupported"
-        unsup=-unsupported
-        "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx" $unsup || say "WARN  the rights cannot be changed"
-      fi
-      srv "$ORA_USER" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
-      if [ -n "$before" ]; then "$crs" setperm resource "$res" -u "$before" $unsup || say "WARN  cannot restore the entry $before"
-      else "$crs" setperm resource "$res" -x "user:$ORA_USER:rwx" $unsup || say "WARN  cannot remove the added entry user:$ORA_USER:rwx"; fi
-      "$crs" stat res "$res" -p 2>/dev/null | grep '^ACL=' || true
-    fi
-  fi
-  if moved; then say "PASS  registration moved to the 19c home"; else left=1; say "WARN  the registration is still on the 12.2 home: the rest of the step is done first"; fi
+  if register "$NEW_HOME" "$NEW_HOME" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME"; then say "PASS  registration moved to the 19c home"
+  else left=1; say "WARN  the registration is still on the 12.2 home: the rest of the step is done first"; fi
 fi
 """
 
@@ -894,6 +861,128 @@ v=$(sqv 'select version from v$instance;'); case "$v" in 19.*) say "instance ver
 """.replace("@@OPTIONS@@", options).replace("@@R@@", _ready(p)).replace("@@G@@", _need_grp(p))), confirm="This database will be upgraded to 19c.")
 
 
+_VALIDATE = r"""
+sq <<'SQL'
+col comp_id for a12
+col version for a14
+col owner for a25
+select version from v$instance;
+select name, open_mode, restricted from v$pdbs;
+select con_id, comp_id, version, status from cdb_registry order by 1,2;
+select con_id, patch_id, action, status from cdb_registry_sqlpatch order by 1;
+select con_id, owner, object_type, count(*) from cdb_objects where status='INVALID' group by con_id, owner, object_type order by 1,2,3;
+select name, value from v$parameter where name in ('compatible','open_links','job_queue_processes');
+SQL
+say "databases registered in Oracle Restart (check there is no stale entry for this instance):"
+"$ORACLE_HOME/bin/srvctl" config database
+"""
+
+
+_FRA_WATCH = r"""
+sq <<'SQL'
+col name for a20
+select name, round(space_limit/1024/1024/1024) limit_gb, round(space_used/1024/1024/1024) used_gb, round(space_used/space_limit*100,1) pct from v$recovery_file_dest;
+select name, guarantee_flashback_database, round(storage_size/1024/1024/1024,1) gb from v$restore_point;
+SQL
+"""
+
+
+def _au_cfg(p: Project) -> str:
+    return r"""
+mkdir -p "$AU_DIR"
+cat > "$AU_DIR/${SID}.cfg" <<CFG
+global.autoupg_log_dir=$AU_DIR/logs
+upg1.source_home=$OLD_HOME
+upg1.target_home=$NEW_HOME
+upg1.sid=$SID
+""" + "".join(line + "\n" for line in p.au_config()) + r"""CFG
+cat "$AU_DIR/${SID}.cfg"
+JAVA="$NEW_HOME/jdk/bin/java"; JAR=$(ls "$STAGE_DIR"/autoupgrade_jar/*.jar | head -1); [ -n "$JAR" ] || die "autoupgrade.jar is not uploaded"
+[ -x "$JAVA" ] || die "install the 19c home first"
+"""
+
+
+_AU_PRE = r"""
+mkdir -p "$AU_DIR" && chown "$ORA_USER" "$AU_DIR" || die "cannot create $AU_DIR"
+"""
+
+_DG_FILE = '/var/lib/oub/$NAME/dg_before.env'
+
+
+def _primary_before(add) -> None:
+    add("p10_defer", "Stop redo shipping to the standbys", "Upgrade",
+        "Stop the application first. Sends the last redo, disables the broker and defers every standby destination. The standbys "
+        "stay on 12.2 as a second way back. The old settings are saved and put back after the standbys are on 19c.",
+        'F="%s"; mkdir -p "$(dirname "$F")"\n' % _DG_FILE +
+        'if [ ! -f "$F" ]; then\n'
+        '  vals=$(' + _ora(pri.DEFER_READ).rstrip() + '\n) || die "cannot read the Data Guard settings; nothing was changed"\n'
+        """  printf '%s\\n' "$vals" | grep -E '^(STATE_[0-9]+=[a-z]+|BROKER=(TRUE|FALSE))$' > "$F"\n"""
+        '  grep -q "^BROKER=" "$F" || { rm -f "$F"; die "cannot save the Data Guard settings; nothing was changed"; }\n'
+        'fi\nsay "saved settings:"; cat "$F"\n' + _ora(pri.DEFER),
+        confirm="PRODUCTION: redo shipping to all standbys stops and the broker is disabled.")
+    add("p11_grp", "Create the guaranteed restore point", "Upgrade",
+        "The way back: flashback database to this point, then open on 12.2. It needs free space in the recovery area until it "
+        "is dropped.", _ora(pri.CREATE_GRP))
+
+
+def _primary_after(add) -> None:
+    add("s13_validate", "Validate the upgraded database", "Test",
+        "Components, SQL patches, PDB state and invalid objects. All components should be VALID (or OPTION OFF).",
+        _ora(_VALIDATE), repeatable=True)
+    add("s14_fra", "Watch FRA space", "Test", "Flashback logs and archived logs grow while the restore point exists. "
+        "If the recovery area fills up, the database stops. Run often.", _ora(_FRA_WATCH), repeatable=True)
+    add("s15_app_test", "Application test", "Test",
+        "Test the application. This is the moment to decide: go on with 19c, or use the step 'Way back'. Data written "
+        "after the restore point is lost if you go back.", kind="manual")
+    add("p20_enable", "Start redo shipping again", "Standbys",
+        "Run only after EVERY standby was moved to the 19c home (choose 'Standby after primary' on the Method page and connect "
+        "to each standby). Puts the destination states and the broker back.",
+        r"""
+[ -f "@@F@@" ] || die "the saved Data Guard settings are missing (@@F@@)"
+DG_SAVED=$(tr '\n' ' ' < "@@F@@")
+""".replace("@@F@@", _DG_FILE) + as_user("ORA_USER", ORA_FUNCS + pri.ENABLE, _ENV + ' DG_SAVED="$DG_SAVED"'),
+        confirm="Redo shipping to the standbys starts. A standby that is still on 12.2 will stop applying.")
+    add("p21_drop_grp", "Drop the restore point (no way back after this)", "Finish up",
+        "When the application runs well on 19c. Frees the recovery area.", _ora(pri.DROP_GRP),
+        confirm="After this the database can NOT be flashed back to 12.2.")
+    add("p30_back", "Way back: flashback to 12.2", "Return",
+        "Only if the upgrade has to be undone, before the restore point is dropped. Stops the database, moves Oracle Restart "
+        "and oratab back to the 12.2 home, flashes back to the restore point and opens with RESETLOGS. Everything written after "
+        "the restore point is lost. Then run 'Start redo shipping again'. Standbys that were already moved to 19c must be "
+        "rebuilt or flashed back by hand.",
+        pri.REGISTRY_FUNCS + _ora(pri.BACK_CHECK) + r"""
+if registered_at "$NEW_HOME"; then
+  asu "$ORA_USER" "$NEW_HOME" "$NEW_HOME/bin/srvctl" stop database -db "$DB_UNIQUE_NAME" || say "the database was not running"
+  register "$OLD_HOME" "$NEW_HOME" downgrade database -db "$DB_UNIQUE_NAME" -oraclehome "$OLD_HOME" -targetversion 12.2.0.1 || say "WARN  Oracle Restart still has the 19c home: the flashback goes on, send this log"
+  if conf "$OLD_HOME" | grep -q "^Spfile:.*$NEW_HOME"; then register_spfile=1; else register_spfile=""; fi
+  [ -z "$register_spfile" ] || asu "$ORA_USER" "$OLD_HOME" "$OLD_HOME/bin/srvctl" modify database -db "$DB_UNIQUE_NAME" -spfile "$OLD_HOME/dbs/spfile$SID.ora" || say "WARN  set the spfile path of the registration by hand"
+fi
+printf 'shutdown immediate\nexit\n' | runuser -u "$ORA_USER" -- env ORACLE_HOME="$CUR_HOME" ORACLE_SID="$SID" "$CUR_HOME/bin/sqlplus" -L -s "/ as sysdba" || true
+""" + _ora(pri.FLASHBACK) + r"""
+oratab_home "$OLD_HOME"
+if registered_at "$OLD_HOME"; then
+  printf 'shutdown immediate\nexit\n' | runuser -u "$ORA_USER" -- env ORACLE_HOME="$OLD_HOME" ORACLE_SID="$SID" "$OLD_HOME/bin/sqlplus" -L -s "/ as sysdba" || true
+  asu "$ORA_USER" "$OLD_HOME" "$OLD_HOME/bin/srvctl" start database -db "$DB_UNIQUE_NAME" || die "Oracle Restart cannot start the database: start it with sqlplus and send this log"
+fi
+""", confirm="PRODUCTION: everything written since the restore point is LOST and the database goes back to 12.2.")
+
+
+def _redo_steps(add) -> None:
+    add("r10_switch", "Move this standby to 19c and apply the redo of the upgrade", "Upgrade",
+        "Stops redo apply, copies password, parameter, broker and network files to the 19c home, moves the Oracle Restart "
+        "registration and oratab, mounts from 19c and starts redo apply.",
+        pri.REGISTRY_FUNCS + r"""
+if [ "$CUR_HOME" != "$NEW_HOME" ]; then
+""" + _ora(pri.SWITCH_PREPARE) + r"""
+fi
+CUR_HOME=$NEW_HOME
+registered_at "$NEW_HOME" || register "$NEW_HOME" "$NEW_HOME" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || say "WARN  Oracle Restart still has the 12.2 home"
+oratab_home "$NEW_HOME"
+""" + _ora(pri.SWITCH_START), confirm="This standby is restarted from the 19c home.")
+    add("r11_lag", "Check redo apply on this standby (read only)", "Test",
+        "Lag and gap. It reaches zero after redo shipping was started again on the primary.", _ora(pri.STANDBY_LAG), repeatable=True)
+
+
 def _detect_step(p: Project, add) -> None:
     """Read only, except that it brings along parameter values saved by an earlier version of this program."""
     up = ["s11_au_analyze", "s12_au_deploy"] if p.method == "autoupgrade" else ["s11_dbua_prereq", "s12_dbua_upgrade"]
@@ -958,7 +1047,12 @@ JAR_OK=""; ls "$STAGE_DIR"/autoupgrade_jar/*.jar >/dev/null 2>&1 && { JAR_OK=1; 
 [ -n "$GI_OK" ] && [ -n "$DB_OK" ] && { @@JARTEST@@; } && echo "OUB-DONE s04_upload nothing left to copy"
 true
 """
-    if p.standby_mode == "failover":
+    if p.standby_mode == "primary":
+        prim = ('[ "$r" = PRIMARY ] && [ "$(sqv "select count(*) from v\\$restore_point where name=\'%s\';")" = 1 ] '
+                '&& echo "OUB-DONE p11_grp the restore point exists"' % pri.GRP)
+    elif p.standby_mode == "redo":
+        prim = 'true'
+    elif p.standby_mode == "failover":
         prim = ('[ "$r" = PRIMARY ] && { if detached; then echo "OUB-DONE s10_failover already an independent database"; '
                 'else say "THIS IS A PRIMARY DATABASE that this program did not detach: it will not be upgraded."; fi; }')
     else:
@@ -981,15 +1075,21 @@ def plan(p: Project) -> List[Step]:
     def add(id_, title, phase, help_, body="", **kw):
         steps.append(Step(id_, title, phase, help_, (head + body) if body else "", **kw))
 
+    primary, redo = p.standby_mode == "primary", p.standby_mode == "redo"
     # ---- prepare
     _detect_step(p, add)
-    add("s01_precheck", "Precheck of the standby (read only)", "Prepare",
+    add("s01_precheck", "Precheck of this server (read only)", "Prepare",
         "Runs precheck and shows all results, including every container and the broker. Changes nothing.",
         as_user("ORA_USER", precheck, "", tag="OUBPRE"), repeatable=True)
 
-    add("s02_gate", "Go / no-go checks (read only)", "Prepare",
+    if primary:
+        add("p02_gate", "Go / no-go checks of the primary (read only)", "Prepare",
+            "Role, COMPATIBLE, ARCHIVELOG, recovery area, a recent RMAN backup, standby destinations without gap, fast-start "
+            "failover and free space. Fix every FAIL before going on.", _ora(pri.GATE), repeatable=True)
+    elif not redo:
+        add("s02_gate", "Go / no-go checks (read only)", "Prepare",
         "Role, COMPATIBLE, FRA, broker status, free space and clock. Fix every FAIL before going on.",
-        _ora(r"""
+            _ora(r"""
 bad=0
 check() { if [ "$1" = ok ]; then say "PASS  $2"; else say "FAIL  $2"; bad=1; fi; }
 r=$(role); case "$r" in "PHYSICAL STANDBY") check ok "role is $r" ;; *) check no "role is '$r', expected PHYSICAL STANDBY" ;; esac
@@ -1019,7 +1119,20 @@ say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev
         "4. Oracle Support (SR) confirmed the way back: flashback of an upgraded snapshot standby to 12.2.\n"
         "5. The primary keeps its archived logs long enough to resynchronise this standby after the test.",
         kind="manual")
-    if p.standby_mode == "failover":
+    if primary:
+        steps[-1].help = (
+            "Confirm all of these yourself:\n"
+            "1. A validated RMAN backup exists and you know how to restore it (second way back after the restore point).\n"
+            "2. A change window is agreed: the application is down from the step that stops redo shipping until the test passed.\n"
+            "3. The same upgrade was run from the beginning to the end on a copy of this database.\n"
+            "4. Backup jobs that delete archived logs are off during the window: the standbys still need them.")
+    elif redo:
+        steps[-1].help = (
+            "Confirm all of these yourself:\n"
+            "1. The primary is upgraded to 19c and validated.\n"
+            "2. The primary still has every archived log since redo shipping was stopped.\n"
+            "3. The 19c home here will get the same release update as on the primary.")
+    elif p.standby_mode == "failover":
         steps[-1].help = (
             "Confirm all of these yourself:\n"
             "1. The primary and the other standbys are healthy: after the failover this server protects nothing.\n"
@@ -1032,17 +1145,18 @@ say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev
         "Uploads the files chosen on the Files page. A broken upload resumes; every file is verified with SHA-256.",
         kind="upload")
 
-    add("s05_clock", "Set the server clock (NTP or by hand)", "Prepare",
-        "Stops the database and Grid, sets the time from the NTP server, then starts Grid again. Skipped when the "
-        "clock is already right. Without an NTP server on the Server page, set the time by hand first: this step then "
-        "only writes it to the hardware clock, so it survives a reboot, and restarts nothing.",
-        r"""
+    if not (primary or redo):   # it stops the database and Grid: never as part of a plan for the primary
+        add("s05_clock", "Set the server clock (NTP or by hand)", "Prepare",
+            "Stops the database and Grid, sets the time from the NTP server, then starts Grid again. Skipped when the "
+            "clock is already right. Without an NTP server on the Server page, set the time by hand first: this step then "
+            "only writes it to the hardware clock, so it survives a reboot, and restarts nothing.",
+            r"""
 if [ -z "$NTP_SERVER" ]; then
-  say "no NTP server: the server time is taken as correct: $(date '+%F %T %Z')"
-  say "hardware clock before: $(hwclock -r 2>&1)"
-  run hwclock --systohc
-  say "hardware clock after: $(hwclock -r 2>&1)"
-  exit 0
+      say "no NTP server: the server time is taken as correct: $(date '+%F %T %Z')"
+      say "hardware clock before: $(hwclock -r 2>&1)"
+      run hwclock --systohc
+      say "hardware clock after: $(hwclock -r 2>&1)"
+      exit 0
 fi
 command -v chronyd >/dev/null || die "chrony is not installed"
 off=$(chronyd -Q -t 15 "server $NTP_SERVER iburst" 2>&1 | tee /dev/stderr | awk '/System clock wrong by/ {print $(NF-2)}' | tail -1)
@@ -1053,7 +1167,7 @@ say "clock offset is $off seconds; stopping the database and Grid"
 sed -i 's/^\(server\|pool\) /#&/' /etc/chrony.conf
 grep -qx "server $NTP_SERVER iburst" /etc/chrony.conf || echo "server $NTP_SERVER iburst" >> /etc/chrony.conf
 """ + as_user("ORA_USER", ORA_FUNCS + '"$CUR_HOME/bin/srvctl" stop database -db "$DBU" || say "database was not running"', _ENV)
-        + r"""
+            + r"""
 run "$GRID_HOME/bin/crsctl" stop has
 run systemctl restart chronyd
 sleep 5
@@ -1064,8 +1178,8 @@ say "server date is now $(date '+%F %T')"
 run "$GRID_HOME/bin/crsctl" start has
 sleep 60
 """ + as_user("ORA_USER", ORA_FUNCS + '"$CUR_HOME/bin/srvctl" start database -db "$DBU" || say "already started"\nsleep 20\n'
-                              'sq <<\'SQL\'\nselect instance_name, status, database_role, open_mode from v$instance, v$database;\nSQL', _ENV),
-        confirm="The database and Grid on the standby will be stopped and the clock changed.")
+                                  'sq <<\'SQL\'\nselect instance_name, status, database_role, open_mode from v$instance, v$database;\nSQL', _ENV),
+            confirm="The database and Grid on the standby will be stopped and the clock changed.")
 
     # ---- software
     add("s06_gi_prepare", "Grid patch: new OPatch and conflict analysis", "Software",
@@ -1098,7 +1212,7 @@ cd "$STAGE_DIR/gi_ru" || die "cannot enter $STAGE_DIR/gi_ru"  # opatchauto refus
 run "$GRID_HOME/OPatch/opatchauto" apply "$P" -oh "$GRID_HOME"
 run runuser -u "$GRID_USER" -- "$GRID_HOME/OPatch/opatch" lspatches -oh "$GRID_HOME"
 run "$GRID_HOME/bin/crsctl" stat res -t
-""", confirm="Grid Infrastructure and the database on the standby will be restarted.")
+""", confirm="Grid Infrastructure and the database on this server will be stopped and restarted%s." % (": PRODUCTION DOWNTIME" if primary else ""))
 
     add("s08_db_home", "Install the 19c database software with the RU", "Software",
         "Software only, in a new home. No database is touched. The OS groups are copied from the 12.2 home. "
@@ -1162,7 +1276,17 @@ run "$NEW_HOME/root.sh"
 run runuser -u "$ORA_USER" -- "$NEW_HOME/OPatch/opatch" lspatches -oh "$NEW_HOME"
 """)
 
+    cfg = _au_cfg(p)
+    au_pre = _AU_PRE
     # ---- upgrade
+    if redo:
+        _redo_steps(add)
+        return steps
+    if primary:
+        _primary_before(add)
+        (_dbua_steps(p, add) if p.method == "dbua" else _au_steps(p, add, au_pre, cfg))
+        _primary_after(add)
+        return steps
     add("s09_isolate", "Block database links on the standby", "Upgrade",
         "Lists all database links, then sets open_links=0 and job_queue_processes=0 and restarts the standby, so the "
         "test copy cannot reach production or run jobs. The old values are saved and put back at the end. Links are "
@@ -1224,22 +1348,6 @@ SQL
 [ "$(sqv "select count(*) from v\$restore_point where guarantee_flashback_database='YES';")" -ge 1 ] || die "NO guaranteed restore point: do not upgrade"
 """)), needs_password=True, confirm="The standby stops applying redo and is opened read write.")
 
-    cfg = r"""
-mkdir -p "$AU_DIR"
-cat > "$AU_DIR/${SID}.cfg" <<CFG
-global.autoupg_log_dir=$AU_DIR/logs
-upg1.source_home=$OLD_HOME
-upg1.target_home=$NEW_HOME
-upg1.sid=$SID
-""" + "".join(line + "\n" for line in p.au_config()) + r"""CFG
-cat "$AU_DIR/${SID}.cfg"
-JAVA="$NEW_HOME/jdk/bin/java"; JAR=$(ls "$STAGE_DIR"/autoupgrade_jar/*.jar | head -1); [ -n "$JAR" ] || die "autoupgrade.jar is not uploaded"
-[ -x "$JAVA" ] || die "install the 19c home first"
-"""
-    au_pre = r"""
-mkdir -p "$AU_DIR" && chown "$ORA_USER" "$AU_DIR" || die "cannot create $AU_DIR"
-"""
-
     if p.method == "dbua":
         _dbua_steps(p, add)
     else:
@@ -1247,31 +1355,11 @@ mkdir -p "$AU_DIR" && chown "$ORA_USER" "$AU_DIR" || die "cannot create $AU_DIR"
 
     add("s13_validate", "Validate the upgraded database", "Test",
         "Components, SQL patches, PDB state and invalid objects. All components should be VALID (or OPTION OFF).",
-        _ora(r"""
-sq <<'SQL'
-col comp_id for a12
-col version for a14
-col owner for a25
-select version from v$instance;
-select name, open_mode, restricted from v$pdbs;
-select con_id, comp_id, version, status from cdb_registry order by 1,2;
-select con_id, patch_id, action, status from cdb_registry_sqlpatch order by 1;
-select con_id, owner, object_type, count(*) from cdb_objects where status='INVALID' group by con_id, owner, object_type order by 1,2,3;
-select name, value from v$parameter where name in ('compatible','open_links','job_queue_processes');
-SQL
-say "databases registered in Oracle Restart (check there is no stale entry for this instance):"
-"$ORACLE_HOME/bin/srvctl" config database
-"""), repeatable=True)
+        _ora(_VALIDATE), repeatable=True)
 
     add("s14_fra", "Watch FRA space during the test", "Test",
         "Flashback logs grow while the application is tested. If the FRA fills up, the database stops. Run often.",
-        _ora(r"""
-sq <<'SQL'
-col name for a20
-select name, round(space_limit/1024/1024/1024) limit_gb, round(space_used/1024/1024/1024) used_gb, round(space_used/space_limit*100,1) pct from v$recovery_file_dest;
-select name, guarantee_flashback_database, round(storage_size/1024/1024/1024,1) gb from v$restore_point;
-SQL
-"""), repeatable=True)
+        _ora(_FRA_WATCH), repeatable=True)
 
     add("s15_app_test", "Application test", "Test",
         "Point the test application to this server and the PDB, and test. Mark as done when the test is finished.\n"
