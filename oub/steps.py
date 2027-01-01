@@ -536,10 +536,42 @@ start_db() {  # through Oracle Restart when it knows the database, otherwise wit
   else printf 'whenever sqlerror exit failure\nstartup\nexit\n' | "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba"; fi
 }
 if ! running; then say "the database is down: starting it from the 19c home"; start_db || die "cannot start the database"; fi
-for c in $(containers); do
-  [ "$(inc "$c" "select count(*) from dba_registry where comp_id='CATPROC' and status='VALID' and version like '19.%';")" = 1 ] \
-    || die "$c is not upgraded and valid (or not open): run the upgrade step first. Nothing was changed."
-done
+plus() { "$ORACLE_HOME/bin/sqlplus" -L -s "/ as sysdba"; }
+case "$(sqv 'select status from v$instance;')" in
+  "OPEN MIGRATE") say "the database is still in upgrade mode: restarting it normally"; bounce_down; start_db || die "cannot start the database" ;;
+  MOUNTED|STARTED) say "the database is not open: opening it"; printf 'alter database open;\nexit\n' | plus || true ;;
+esac
+# dictionary views of a PDB can be read only when it is open; PDB$SEED belongs in READ ONLY
+printf 'alter pluggable database all open;\nexit\n' | plus || true
+if [ "$(sqv "select open_mode from v\$pdbs where name='PDB\$SEED';")" != "READ ONLY" ]; then
+  say "opening PDB\$SEED read only"
+  printf 'alter session set "_oracle_script"=true;\nalter pluggable database pdb$seed close immediate;\nalter pluggable database pdb$seed open read only;\nexit\n' | plus || true
+fi
+list=$(containers) || list=""
+[ -n "$list" ] || die "cannot list the containers: is the database open?"
+state() {  # prints the state of every container; sets recompile when one is upgraded but not validated yet
+  local c st; recompile=""; wrong=""
+  for c in $list; do
+    st=$(inc "$c" "select status||' '||version from dba_registry where comp_id='CATPROC';")
+    say "$c: CATPROC $st"
+    case "$st" in
+      "VALID 19."*) ;;
+      "UPGRADED 19."*|"INVALID 19."*) recompile=1 ;;
+      *) wrong="$wrong $c" ;;
+    esac
+  done
+}
+state
+[ -z "$wrong" ] || die "not upgraded, or cannot be read:$wrong (see the lines above). The parameter file, Oracle Restart and oratab were not changed."
+if [ -n "$recompile" ]; then
+  say "===== recompiling all containers (utlrp) ====="
+  mkdir -p "$AU_DIR/logs/$SID/finish_utlrp"
+  (cd "$ORACLE_HOME/rdbms/admin" && "$ORACLE_HOME/perl/bin/perl" catcon.pl -n 4 -e -l "$AU_DIR/logs/$SID/finish_utlrp" -b utlrp -d "$ORACLE_HOME/rdbms/admin" utlrp.sql) \
+    || die "utlrp failed: read the logs in $AU_DIR/logs/$SID/finish_utlrp"
+  printf 'alter pluggable database all open;\nexit\n' | plus || true
+  state
+  [ -z "$recompile$wrong" ] || die "CATPROC is still not VALID after utlrp: read the logs in $AU_DIR/logs/$SID/finish_utlrp and dba_errors"
+fi
 say "PASS  every container is upgraded"
 
 say "===== parameter file ====="

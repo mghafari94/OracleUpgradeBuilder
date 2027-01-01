@@ -1,6 +1,6 @@
 Download the `.exe` file and run it. One file, nothing else to install.
 
-- New step after the upgrade, **Finish: parameter file, Oracle Restart and oratab**: replaces the upgrade-time pfile (the old one is kept), copies missing network files, moves the Oracle Restart registration and oratab to the 19c home, restarts the database and opens the PDBs.
+- Fix: the Finish step stopped with "PDB$SEED is not upgraded and valid (or not open)" without showing why. It now opens the PDBs (PDB$SEED read only), shows the CATPROC state of every container and, when a container is upgraded but not validated yet, runs utlrp before going on.
 - No other step changed. Steps already done stay done.
 
-The new step has not been run against a real Oracle server by the program.
+The Finish step has not been run to the end against a real Oracle server by the program.
