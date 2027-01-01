@@ -543,6 +543,17 @@ lines() {  # $1 = container, $2 = query; one value per line. An empty result is 
   printf '%s\n' "$out" | sed 's/[[:space:]]*$//' | grep -v '^$'
   return 0
 }
+seed_mode() {  # $1 = read only | read write
+  sq <<SQL
+alter session set "_oracle_script"=true;
+alter pluggable database pdb\$seed close immediate instances=all;
+alter pluggable database pdb\$seed open $1;
+SQL
+}
+seed_read_only() {
+  [ "$(sqv "select open_mode from v\$pdbs where name='PDB\$SEED';")" = "READ ONLY" ] && return 0
+  seed_mode 'read only' || say "FAIL  PDB\$SEED is not read only: open it read only by hand"
+}
 MM_NAME="(object_name like 'ORD%' or object_name like 'SI\\_%' escape '\\')"
 STUB="from dba_objects o where o.owner='PUBLIC' and o.object_type='SYNONYM' and o.status='INVALID' and o.oracle_maintained='Y' and o.sharing='METADATA LINK' and $MM_NAME and not exists (select 1 from dba_synonyms s where s.owner='PUBLIC' and s.synonym_name=o.object_name) and not exists (select 1 from dba_users where username='ORDSYS')"
 APP="(select username from dba_users where oracle_maintained='N')"
@@ -572,12 +583,23 @@ for row in $(printf '%s\n' "$pdbs" | tr -d ' '); do
     printf '%s\n' "$used"
     die "$c: the application uses Multimedia (above), which 19c does not have. Nothing was dropped here."
   fi
-  case "$mode" in READWRITE|MIGRATE) ;; *) say "WARN  $count leftover synonym(s), but $c is $mode: left as they are"; continue ;; esac
+  seed=""
+  case "$mode" in
+    READWRITE|MIGRATE) ;;
+    *) [ "$c" = 'PDB$SEED' ] && [ "$mode" = READONLY ] || { say "WARN  $count leftover synonym(s), but $c is $mode: left as they are"; continue; }
+       seed=1 ;;
+  esac
   say "dropping $count leftover public synonym(s): no target, not in CDB\$ROOT, used by no application object"
   printf '%s\n' "$names"
+  if [ -n "$seed" ]; then
+    say "opening PDB\$SEED read write for this; it is put back to read only"
+    trap seed_read_only EXIT
+    seed_mode 'read write' || { seed_read_only; die "cannot open PDB\$SEED read write: nothing was dropped there"; }
+  fi
   { printf 'alter session set container=%s;\nalter session set "_oracle_script"=true;\n' "$c"
     printf 'drop public synonym %s;\n' $names
   } | sq || say "read the errors above"
+  if [ -n "$seed" ]; then seed_read_only; trap - EXIT; fi
   left=$(lines "$c" "select object_name $STUB;" | grep -cxF -f <(printf '%s\n' "$names"))
   [ "$left" = 0 ] || die "$c: $left synonym(s) could not be dropped"
   say "PASS  $c: $count leftover synonym(s) dropped"
@@ -588,7 +610,7 @@ done
 def _multimedia_step(add) -> None:
     add("s13_multimedia", "Remove Multimedia leftovers", "Test",
         "19c has no Oracle Multimedia. Drops the ORD*/SI_* public synonyms that stayed behind in a PDB without a target "
-        "and without a counterpart in CDB$ROOT. It first checks that no application object or column uses Multimedia and "
+        "and without a counterpart in CDB$ROOT. PDB$SEED is opened read write for this and put back to read only. It first checks that no application object or column uses Multimedia and "
         "stops without dropping if one does.", _AU_PRE + _ora(_MULTIMEDIA), repeatable=True,
         confirm="Leftover Multimedia public synonyms are dropped in the PDBs. Nothing else is touched.")
 
