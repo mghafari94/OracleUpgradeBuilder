@@ -432,7 +432,7 @@ check("check is clean afterwards", err == "", err + "\n".join(log[-20:]))
 
 # finish after the upgrade
 (tmp / "au/upgrade_mode").unlink(missing_ok=True)
-fin = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *"select open_mode from v"*) echo "READ ONLY" ;;\n *dba_registry*) [ -f %s/upg ] && echo "UPGRADED 19.0.0.0.0" || echo "VALID 19.0.0.0.0" ;;\nesac\n' % (state, state)
+fin = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *"select open_mode from v"*) echo "READ ONLY" ;;\n *listagg*) ;;\n *dba_registry*) [ -f %s/upg ] && echo "UPGRADED 19.0.0.0.0" || echo "VALID 19.0.0.0.0" ;;\nesac\n' % (state, state)
 stub(new / "bin/sqlplus", fin)
 stub(new / "bin/srvctl", 'echo "$*" >> %s/fsrv\ncase "$1" in\n config) [ -f %s/moved ] && echo "Oracle home: %s" || { echo PRCD-1229; exit 1; } ;;\n upgrade) touch %s/moved ;;\nesac\n' % (state, state, new, state))
 sid = proj.sid
@@ -465,16 +465,36 @@ err = run(proj, "s12_finish")
 check("still not valid after utlrp stops", "still not VALID" in "\n".join(log), "\n".join(log[-10:]))
 (state / "upg").unlink()
 
-# PDB$SEED that cannot be opened read only until it was opened read write once
-sd = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"open read write"*) : > %s/rw ;;\n *"open read only"*) [ -f %s/rw ] && echo "READ ONLY" > %s/seed ;;\n *"close immediate"*) echo MOUNTED > %s/seed ;;\n *"select open_mode from v"*) cat %s/seed ;;\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB\\$SEED\\n" ;;\n *dba_registry*) echo "VALID 19.0.0.0.0" ;;\nesac\n' % ((state,) * 6)
+# PDB$SEED that the upgrade left on 12.2 is upgraded alone
+sd = """in=$(cat); d=@D@
+case "$in" in
+ *"open upgrade"*) echo MIGRATE > $d/seed ;;
+ *"open read write"*) echo "READ WRITE" > $d/seed ;;
+ *"open read only"*) [ -f $d/old ] || echo "READ ONLY" > $d/seed ;;
+ *"close immediate"*) echo MOUNTED > $d/seed ;;
+ *"select open_mode from v"*) cat $d/seed ;;
+ *'from v$containers'*) printf 'CDB$ROOT\\nPDB$SEED\\n' ;;
+ *listagg*) ;;
+ *'container=PDB$SEED'*dba_registry*) [ -f $d/old ] && echo 'ORA-04063: view "SYS.DBA_REGISTRY" has errors' || echo "VALID 19.0.0.0.0" ;;
+ *dba_registry*) echo "VALID 19.0.0.0.0" ;;
+esac
+""".replace("@D@", str(state))
 stub(new / "bin/sqlplus", sd)
-(state / "seed").write_text("MOUNTED"); os.chmod(state / "seed", 0o666)
+stub(new / "bin/dbupgrade", 'echo "$*" >> %s/dbup.log; rm -f %s/old\n' % (state, state))
+(state / "seed").write_text("MOUNTED"); (state / "old").write_text(""); os.chmod(state / "seed", 0o666)
+subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
 err = run(proj, "s12_finish")
-check("seed is opened read write once, then read only", err == "" and (state / "seed").read_text().strip() == "READ ONLY" and (state / "rw").exists(), err + "\n".join(log[-20:]))
-(state / "rw").unlink(); (state / "seed").write_text("MOUNTED")
-stub(new / "bin/sqlplus", sd.replace('*"open read write"*) : > %s/rw' % state, '*"open read write"*) :'))
+sent = (state / "dbup.log").read_text() if (state / "dbup.log").exists() else ""
+check("only the PDB left on 12.2 is upgraded", err == "" and sent.count("\n") == 1 and "-c PDB$SEED -l" in sent, err + sent + "\n".join(log[-25:]))
+check("seed ends read only", (state / "seed").read_text().strip() == "READ ONLY")
+(state / "old").write_text(""); (state / "seed").write_text("MOUNTED")
+stub(new / "bin/dbupgrade", "true\n")
 err = run(proj, "s12_finish")
-check("seed that does not open stops the step", "does not open" in "\n".join(log), "\n".join(log[-10:]))
+check("a PDB still on 12.2 after dbupgrade stops the step", "still not upgraded" in "\n".join(log), "\n".join(log[-12:]))
+(state / "old").unlink(); (state / "seed").write_text("READ ONLY")
+(state / "dbup.log").unlink()
+err = run(proj, "s12_finish")
+check("nothing is upgraded when every container is on 19", err == "" and not (state / "dbup.log").exists(), err + "\n".join(log[-10:]))
 stub(new / "bin/sqlplus", fin)
 cur.write_text("compatible='12.2.0'\nmine=1\n")
 err = run(proj, "s12_finish")

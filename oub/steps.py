@@ -544,37 +544,51 @@ esac
 # dictionary views of a PDB can be read only when it is open; PDB$SEED belongs in READ ONLY
 printf 'alter pluggable database all open;\nexit\n' | plus || true
 seed_mode() { sqv "select open_mode from v\$pdbs where name='PDB\$SEED';"; }
-seed() { printf 'alter session set "_oracle_script"=true;\nalter pluggable database pdb$seed %s;\nexit\n' "$1" | plus || true; }
+pdb_alter() {  # $1 = PDB, $2 = what to do. PDB$SEED can be changed only with _oracle_script
+  printf 'alter session set "_oracle_script"=true;\nalter pluggable database %s %s;\nexit\n' "$1" "$2" | plus || true
+}
 if [ "$(seed_mode)" != "READ ONLY" ]; then
   say "PDB\$SEED is '$(seed_mode)': opening it read only"
-  seed "close immediate"; seed "open read only"
+  pdb_alter 'PDB$SEED' "close immediate"; pdb_alter 'PDB$SEED' "open read only"
   if [ "$(seed_mode)" != "READ ONLY" ]; then
-    # ORA-16000 here: the seed has to write something on its first open after the upgrade
-    say "it does not open read only yet: opening it read write once, then read only"
-    seed "open read write"; seed "close immediate"; seed "open read only"
+    say "it does not open read only: opening it read write to look inside"
+    pdb_alter 'PDB$SEED' "open read write"
   fi
-  if [ "$(seed_mode)" != "READ ONLY" ]; then
-    sqv "select 'database open mode: '||open_mode from v\$database;"
-    die "PDB\$SEED does not open (see the errors above and the alert log). The parameter file, Oracle Restart and oratab were not changed."
-  fi
-  say "PASS  PDB\$SEED is open read only"
 fi
 list=$(containers) || list=""
 [ -n "$list" ] || die "cannot list the containers: is the database open?"
-state() {  # prints the state of every container; sets recompile when one is upgraded but not validated yet
-  local c st; recompile=""; wrong=""
+state() {  # sets: todo = PDBs still on 12.2, recompile = upgraded but not validated, wrong = cannot tell
+  local c st; recompile=""; wrong=""; todo=""
   for c in $list; do
     st=$(inc "$c" "select status||' '||version from dba_registry where comp_id='CATPROC';")
     say "$c: CATPROC $st"
     case "$st" in
       "VALID 19."*) ;;
       "UPGRADED 19."*|"INVALID 19."*) recompile=1 ;;
+      *" 12."*|*ORA-04063*) if [ "$c" = 'CDB$ROOT' ]; then wrong="$wrong $c"; else todo="$todo $c"; fi ;;
       *) wrong="$wrong $c" ;;
     esac
   done
 }
 state
 [ -z "$wrong" ] || die "not upgraded, or cannot be read:$wrong (see the lines above). The parameter file, Oracle Restart and oratab were not changed."
+if [ -n "$todo" ]; then
+  pgrep -af '[c]atctl\.pl' && die "catctl is already running: nothing was changed"
+  for c in $todo; do
+    log="$AU_DIR/logs/$SID/finish_upgrade/$(printf '%s' "$c" | tr -c 'A-Za-z0-9_' '_')_$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$log"
+    say "===== $c was never upgraded: upgrading only this PDB (logs in $log). This can take an hour. ====="
+    pdb_alter "$c" "close immediate"; pdb_alter "$c" "open upgrade"
+    [ "$(sqv "select open_mode from v\$pdbs where name='$c';")" = MIGRATE ] || die "$c does not open in upgrade mode (see above)"
+    rc=0; "$ORACLE_HOME/bin/dbupgrade" -c "$c" -l "$log" || rc=$?
+    for f in "$log"/upg_summary.log; do [ -f "$f" ] && cat "$f"; done
+    [ "$rc" = 0 ] || die "dbupgrade of $c ended with code $rc: read the logs in $log"
+    pdb_alter "$c" "close immediate"; pdb_alter "$c" "open read write"
+  done
+  state
+  [ -z "$todo$wrong" ] || die "still not upgraded:$todo$wrong. Read the logs in $AU_DIR/logs/$SID/finish_upgrade"
+  recompile=1
+fi
 if [ -n "$recompile" ]; then
   say "===== recompiling all containers (utlrp) ====="
   mkdir -p "$AU_DIR/logs/$SID/finish_utlrp"
@@ -582,8 +596,17 @@ if [ -n "$recompile" ]; then
     || die "utlrp failed: read the logs in $AU_DIR/logs/$SID/finish_utlrp"
   printf 'alter pluggable database all open;\nexit\n' | plus || true
   state
-  [ -z "$recompile$wrong" ] || die "CATPROC is still not VALID after utlrp: read the logs in $AU_DIR/logs/$SID/finish_utlrp and dba_errors"
+  [ -z "$recompile$wrong$todo" ] || die "CATPROC is still not VALID after utlrp: read the logs in $AU_DIR/logs/$SID/finish_utlrp and dba_errors"
 fi
+for c in $list; do
+  bad=$(inc "$c" "select listagg(comp_id,',') within group (order by comp_id) from dba_registry where status='INVALID';")
+  [ -z "$bad" ] || die "$c: invalid components: $bad. The parameter file, Oracle Restart and oratab were not changed."
+done
+if [ "$(seed_mode)" != "READ ONLY" ]; then
+  pdb_alter 'PDB$SEED' "close immediate"; pdb_alter 'PDB$SEED' "open read only"
+  [ "$(seed_mode)" = "READ ONLY" ] || die "PDB\$SEED does not open read only (see the errors above and the alert log). The parameter file, Oracle Restart and oratab were not changed."
+fi
+say "PASS  PDB\$SEED is open read only"
 say "PASS  every container is upgraded"
 
 say "===== parameter file ====="
@@ -746,7 +769,7 @@ fi
         pre + _ora(body), confirm="This database will be upgraded to 19c." if not restart else
         "The database is restarted in upgrade mode and the whole upgrade runs again from the beginning.")
     add("s12_finish", "Finish: parameter file, Oracle Restart and oratab", "Upgrade",
-        "Run after a successful upgrade. Replaces the upgrade-time pfile, copies missing network files, moves the Oracle Restart "
+        "Run after a successful upgrade. A PDB that was left on 12.2 is upgraded first. Then it replaces the upgrade-time pfile, copies missing network files, moves the Oracle Restart "
         "registration and oratab to the 19c home, restarts the database and opens the PDBs. It changes only what is not done yet.",
         au_pre + r"""
 [ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME: the upgrade is not done"
@@ -760,7 +783,7 @@ else
   say "PASS  /etc/oratab changed (old copy: /etc/oratab.before_oub)"
 fi
 grep "^$SID:" /etc/oratab
-""", confirm="The parameter file, Oracle Restart and oratab are changed and the database is restarted.")
+""", confirm="A PDB left on 12.2 is upgraded; the parameter file, Oracle Restart and oratab are changed and the database is restarted.")
 
 
 def _dbua_steps(p: Project, add) -> None:
