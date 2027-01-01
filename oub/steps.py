@@ -1000,6 +1000,41 @@ mkdir -p "$AU_DIR" && chown "$ORA_USER" "$AU_DIR" || die "cannot create $AU_DIR"
 _DG_FILE = '/var/lib/oub/$NAME/dg_before.env'
 
 
+_JOBS_FILE = '/var/lib/oub/$NAME/jobs_before.env'
+
+_JOBS_NOW = "select value from v\\$parameter where name='job_queue_processes';"
+
+
+def _jobs_off_script() -> str:
+    """Root: save job_queue_processes once, then set it to 0."""
+    return ('F="%s"; mkdir -p "$(dirname "$F")"\n' % _JOBS_FILE +
+            'if [ ! -f "$F" ]; then\n'
+            '  v=$(' + _ora('sqv "%s"\n' % _JOBS_NOW).rstrip() + '\n) || die "cannot read job_queue_processes; nothing was changed"\n'
+            """  printf '%s\\n' "$v" | grep -qE '^[0-9]+$' || die "cannot read job_queue_processes (got: $v); nothing was changed"\n"""
+            """  printf 'JOB_QUEUE_PROCESSES_OLD=%s\\n' "$v" > "$F"\n"""
+            'fi\nsay "saved value:"; cat "$F"\n' + _ora(r"""
+sq <<'SQL'
+alter system set job_queue_processes=0 scope=both;
+select name, value from v$parameter where name='job_queue_processes';
+SQL
+"""))
+
+
+def _jobs_on_script(file: str) -> str:
+    """Root: put the saved value back."""
+    return ('F="%s"\n' % file +
+            '[ -f "$F" ] || die "no saved value ($F): nothing was changed"\n'
+            """v=$(sed -n 's/^JOB_QUEUE_PROCESSES_OLD=\\([0-9][0-9]*\\)$/\\1/p' "$F")\n"""
+            '[ -n "$v" ] || die "no job_queue_processes value in $F: nothing was changed"\n'
+            'say "putting back job_queue_processes=$v"\n' +
+            as_user("ORA_USER", ORA_FUNCS + r"""
+sq <<SQL
+alter system set job_queue_processes=$JOBS scope=both;
+select name, value from v\$parameter where name='job_queue_processes';
+SQL
+""", _ENV + ' JOBS="$v"'))
+
+
 def _primary_before(add) -> None:
     add("p10_defer", "Stop redo shipping to the standbys", "Upgrade",
         "Stop the application first. Sends the last redo, disables the broker and defers every standby destination. The standbys "
@@ -1014,6 +1049,10 @@ def _primary_before(add) -> None:
     add("p11_grp", "Create the guaranteed restore point", "Upgrade",
         "The way back: flashback database to this point, then open on 12.2. It needs free space in the recovery area until it "
         "is dropped.", _ora(pri.CREATE_GRP))
+    add("p12_jobs_off", "Save job_queue_processes and set it to 0", "Upgrade",
+        "Saves the current value and sets 0, so no database job starts during the upgrade and the application test. "
+        "A later step puts the saved value back.", _jobs_off_script(),
+        confirm="PRODUCTION: database jobs stop starting until the value is put back.")
 
 
 def _primary_after(add) -> None:
@@ -1026,6 +1065,10 @@ def _primary_after(add) -> None:
     add("s15_app_test", "Application test", "Test",
         "Test the application. This is the moment to decide: go on with 19c, or use the step 'Way back'. Data written "
         "after the restore point is lost if you go back.", kind="manual")
+    add("p16_jobs_on", "Put job_queue_processes back", "Test",
+        "Puts back the value saved before the upgrade. Jobs that are overdue start right away. Run it when the database "
+        "may run its jobs again. Data written by jobs is lost too if you go back to 12.2 afterwards.",
+        _jobs_on_script(_JOBS_FILE), confirm="PRODUCTION: database jobs start running again.")
     add("p20_enable", "Start redo shipping again", "Standbys",
         "Run only after EVERY standby was moved to the 19c home (choose 'Standby after primary' on the Method page and connect "
         "to each standby). Puts the destination states and the broker back.",
@@ -1056,7 +1099,13 @@ if registered_at "$OLD_HOME"; then
   printf 'shutdown immediate\nexit\n' | runuser -u "$ORA_USER" -- env ORACLE_HOME="$OLD_HOME" ORACLE_SID="$SID" "$OLD_HOME/bin/sqlplus" -L -s "/ as sysdba" || true
   asu "$ORA_USER" "$OLD_HOME" "$OLD_HOME/bin/srvctl" start database -db "$DB_UNIQUE_NAME" || die "Oracle Restart cannot start the database: start it with sqlplus and send this log"
 fi
-""", confirm="PRODUCTION: everything written since the restore point is LOST and the database goes back to 12.2.")
+F="@@JOBS@@"
+v=$(sed -n 's/^JOB_QUEUE_PROCESSES_OLD=\([0-9][0-9]*\)$/\1/p' "$F" 2>/dev/null)
+if [ -n "$v" ]; then
+  say "putting back job_queue_processes=$v"
+  printf 'alter system set job_queue_processes=%s scope=both;\nexit\n' "$v" | runuser -u "$ORA_USER" -- env ORACLE_HOME="$OLD_HOME" ORACLE_SID="$SID" "$OLD_HOME/bin/sqlplus" -L -s "/ as sysdba" || say "WARN  set job_queue_processes=$v by hand"
+fi
+""".replace("@@JOBS@@", _JOBS_FILE), confirm="PRODUCTION: everything written since the restore point is LOST and the database goes back to 12.2.")
 
 
 def _remove_old_home(add, mode: str) -> None:
@@ -1507,6 +1556,10 @@ SQL
                 st.help = "Archived logs fill the FRA while the application is tested. If it fills up, the database stops."
             if st.id == "s15_app_test":
                 st.help = "Point the test application to this server and the PDB, and test. Mark as done when finished."
+        add("z70_jobs_back", "Put job_queue_processes back (optional)", "Finish up",
+            "Only if the test needs database jobs. This copy holds the jobs of production: they start right away, and may "
+            "send mail, call web services or run external programs. open_links stays 0.",
+            _jobs_on_script("$ORIG"), confirm="The jobs of this COPY of production start running. Check the job list first.")
         _remove_old_home(add, "failover")
         return steps
 
