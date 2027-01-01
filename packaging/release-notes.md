@@ -1,7 +1,8 @@
-One combo patch zip can now be given instead of the two Release Update files.
+The Server page is now read from the server.
 
-- Files page: new field "Combo patch zip (OJVM + GI Release Update)" with a Clear button.
-- When it is filled, the Database and Grid Release Update fields are switched off; they are not asked for and not uploaded.
-- The combo zip is copied to the server once and used by both the Grid patch and the 19c software install.
-- Without a combo zip nothing changes.
-- The job_queue_processes step warns when the value it saved is already 0.
+- New button "Detect from server": enter the server address and the root password, and the program reads the host name, primary host name, SID, DB unique name, TNS alias, 12.2 home, 19c home and Grid home.
+- Staging and AutoUpgrade folders are proposed on the same mount as the Oracle base.
+- A primary with standby destinations selects "primary" on the Method page.
+- No server values are built into the program any more. A field that cannot be read is left empty and named in the message.
+- The NTP server is not detected; it stays optional.
+- Settings already saved on your computer are still loaded: press Detect to replace them.

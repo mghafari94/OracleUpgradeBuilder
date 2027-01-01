@@ -11,12 +11,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QSyntaxHighlighter, QTextCharFormat
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QInputDialog,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
                                QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import __version__, components as comp_mod, icons, steps as plan_mod
+from . import __version__
+from . import components as comp_mod, detect as detect_mod, icons, steps as plan_mod
 from .hosts import HostCfg
 from .runner import Runner
 from .theme import COLORS, ThemeController
@@ -417,7 +418,8 @@ class MainWindow(QMainWindow):
         area.setWidget(inner)
         v.addWidget(area)
         row = QHBoxLayout()
-        row.addWidget(button("Save and apply", self.apply, True))
+        row.addWidget(button("Detect from server", self.detect, True))
+        row.addWidget(button("Save and apply", self.apply))
         row.addWidget(button("Test connection", self.test_connection))
         row.addStretch()
         v.addLayout(row)
@@ -688,15 +690,54 @@ class MainWindow(QMainWindow):
         p = self.project
         return HostCfg(p.address, p.ssh_port, p.auth, p.key_file, "standby")
 
-    def _connect(self):
+    def _connect(self, host=None):
         if self.transport:
             self.transport.close()
-        h = self._host()
+        h = host or self._host()
         self.transport = SshTransport({SshTransport.host_key(h): self.pw_ssh.text()},
                                       str(APP_DIR / "known_hosts"), self.asker)
 
     def _runner(self, log):
         return Runner(self.transport, self._host(), self.project.name, log, sys_password=self.pw_sys.text())
+
+    def detect(self, sid=""):
+        """Fill the Server page from the server itself.  Needs only the address and the root login."""
+        sid = sid if isinstance(sid, str) else ""
+        address = self.inputs["address"].text().strip()
+        if not address:
+            QMessageBox.warning(self, "Detect", "Enter the server address first.")
+            return
+        h = HostCfg(address, self.port.value(), self.auth.currentText(), self.key_file.text().strip(), "standby")
+
+        def work(log):
+            r = self.transport.run(h, detect_mod.script(sid), timeout=180)
+            log(r.out)
+            if r.rc != 0:
+                raise RuntimeError("detection failed (exit %d)" % r.rc)
+            return r.out
+        self._start("Detect from server", work, lambda out: self._detected(out), host=h)
+
+    def _detected(self, out):
+        values, notes, sids, role, dests = detect_mod.parse(out)
+        if sids:
+            choice, ok = QInputDialog.getItem(self, "Detect", "More than one database on this server:", sids, 0, False)
+            if ok:
+                self.detect(choice)
+            return
+        for key in detect_mod.KEYS:
+            self.inputs[key].setText(values.get(key, ""))
+        # the project name is the state folder on the server: a name that exists is never changed
+        if not self.inputs["name"].text().strip():
+            self.inputs["name"].setText(values.get("db_unique_name", values.get("sid", "")))
+        if role == "PRIMARY" and dests:
+            self.standby_mode.setCurrentIndex(self.standby_mode.findData("primary"))
+            notes.insert(0, "Primary with %d standby destination(s): 'primary' was selected on the Method page." % dests)
+        elif role:
+            notes.insert(0, "Database role: %s. Check the choice on the Method page." % role)
+        missing = [label for key, label in FIELDS if key in detect_mod.KEYS and key not in values]
+        if missing:
+            notes.append("Still empty: " + ", ".join(missing))
+        QMessageBox.information(self, "Detect", "\n\n".join(notes + ["Check the fields, then press Save and apply."]))
 
     def test_connection(self):
         if not self.apply():
@@ -882,12 +923,12 @@ class MainWindow(QMainWindow):
         self._start("Read log", lambda log: self.transport.run(self._host(), script, timeout=120).out, ok)
 
     # ------------------------------------------------------------ worker
-    def _start(self, name, work, on_ok=None, on_error=None):
+    def _start(self, name, work, on_ok=None, on_error=None, host=None):
         if self.thread is not None:
             QMessageBox.information(self, "Busy", "Wait for the current operation, or press Stop waiting.")
             return
         try:
-            self._connect()
+            self._connect(host)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "SSH", str(exc))
             return

@@ -46,7 +46,7 @@ Every push to `main` with a new version number in `oub/__init__.py` publishes a 
 
 ## Use
 
-1. **Server**: standby address, host names, homes, TNS alias for DGMGRL, NTP server. Save.
+1. **Server**: address and root password, then "Detect from server" reads host names, SID, homes and TNS alias. Check, then Save.
 2. **Files**: 19c database home zip, OPatch, `autoupgrade.jar`, and either one combo patch zip or the database RU and Grid RU zips.
 3. **Method**: AutoUpgrade or DBUA (silent), and the options (restore point, time zone, recompile and so on).
 4. Enter the root SSH password and the SYS password at the top. They are not saved.

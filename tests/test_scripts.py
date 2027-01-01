@@ -16,10 +16,21 @@ def check(name, ok, detail=""):
     print("PASS" if ok else "FAIL", name, "" if ok else detail)
 
 
+# the program has no defaults for a server: the tests give their own
+SAMPLE = dict(name="cdgraca", hostname="cdgraca", primary_hostname="cdgracv", sid="cdgraca", db_unique_name="cdgraca",
+              connect_id="cdgraca", old_home="/u02/app/oracle/product/12.2.0/dbhome_1",
+              new_home="/u02/app/oracle/product/19.0.0/dbhome_1", grid_home="/u01/app/grid/product/19.3.0/grid",
+              stage_dir="/u02/stage", au_dir="/u02/autoupgrade")
+
+
+def project(**kw):
+    return steps.Project(**dict(SAMPLE, **kw))
+
+
 # 1. every script, with every heredoc body, parses
 for stop, method, mode in ((True, "autoupgrade", "snapshot"), (False, "autoupgrade", "snapshot"), (True, "dbua", "snapshot"),
                            (True, "autoupgrade", "failover"), (True, "dbua", "failover")):
-    for s in steps.plan(steps.Project(address="x", ntp_server="ntp", stop_shipping=stop, method=method, standby_mode=mode,
+    for s in steps.plan(project(address="x", ntp_server="ntp", stop_shipping=stop, method=method, standby_mode=mode,
                                       opt_failover_grp=mode == "failover")):
         if not s.script:
             continue
@@ -60,7 +71,7 @@ stub(old / "bin/dgmgrl", 'in=$(cat)\necho "$in" | grep -v "^connect" >> %s/dg.lo
 subprocess.run(["chown", "-R", user, str(tmp)], check=True)
 
 host = socket.gethostname().split(".")[0]
-proj = steps.Project(address="local", hostname=host, primary_hostname="someprimary", old_home=str(old), new_home=str(new),
+proj = project(address="local", hostname=host, primary_hostname="someprimary", old_home=str(old), new_home=str(new),
                      grid_home=str(grid), au_dir=str(tmp / "au"), stage_dir=str(tmp / "stage"), ntp_server="ntp")
 log = []
 
@@ -303,14 +314,61 @@ check("patch zips accepted", steps.wrong_files({"gi_ru_zip": "C:\\x\\p40121665_1
 two = {"db_ru_zip": "C:\\a\\db.zip", "gi_ru_zip": "C:\\a\\gi.zip"}
 for files, used, unused in ((two, ["db_ru_zip", "gi_ru_zip"], ["combo_zip"]),
                             (dict(two, combo_zip="C:\\a\\combo.zip"), ["combo_zip"], ["db_ru_zip", "gi_ru_zip"])):
-    pr = steps.Project(address="x", files=files)
+    pr = project(address="x", files=files)
     keys = {f[0]: f[2] for f in steps.needed_files(pr)}
     check("files asked for with %s" % used, all(keys.get(k) for k in used) and not set(unused) & set(keys), keys)
     sc_ = {s.id: s.script for s in steps.plan(pr)}
     gi_dir, db_dir = ("combo_zip", "combo_zip") if "combo_zip" in used else ("gi_ru_zip", "db_ru_zip")
     check("patch steps read the chosen zips %s" % used, 'GRU="$STAGE_DIR/%s"' % gi_dir in sc_["s06_gi_prepare"]
           and '"$STAGE_DIR"/%s/*.zip' % db_dir in sc_["s08_db_home"] and "@@" not in sc_["s06_gi_prepare"] + sc_["s08_db_home"])
-clock = next(s for s in steps.plan(steps.Project(address="x")) if s.id == "s05_clock")
+# detection of the Server page, on a fake server
+from oub import detect
+d_ = Path(tempfile.mkdtemp()); os.chmod(d_, 0o755)
+root, ora, grd, ora19 = d_ / "root", d_ / "u02/app/oracle/product/12.2.0/dbhome_1", d_ / "u01/grid", d_ / "u02/app/oracle/product/19.0.0/dbhome_1"
+for x in (root / "etc/oracle", d_ / "inv/ContentsXML", ora / "bin", ora / "inventory/ContentsXML", grd / "bin", d_ / "bin"):
+    x.mkdir(parents=True)
+(root / "etc/oratab").write_text("+ASM:%s:N\nprod:%s:N\n" % (grd, ora))
+(root / "etc/oraInst.loc").write_text("inventory_loc=%s\ninst_group=oinstall\n" % (d_ / "inv"))
+(root / "etc/oracle/olr.loc").write_text("olrconfig_loc=/x\ncrs_home=%s\n" % grd)
+(d_ / "inv/ContentsXML/inventory.xml").write_text('<HOME NAME="g" LOC="%s" TYPE="O" IDX="1" CRS="true"/>\n<HOME NAME="o" LOC="%s" TYPE="O" IDX="2"/>\n' % (grd, ora))
+(ora / "inventory/ContentsXML/comps.xml").write_text('<COMP NAME="oracle.server" VER="12.2.0.1.0" BUILD="x">\n')
+
+
+def fake(path, text):
+    path.write_text("#!/bin/bash\n" + text); path.chmod(0o755)
+
+
+fake(d_ / "bin/hostname", "echo vm1\n")
+fake(d_ / "bin/ps", "cat %s/pmon\n" % d_)
+fake(d_ / "bin/pgrep", "exit 1\n")
+fake(d_ / "bin/runuser", 'shift 3\nexec "$@"\n')
+fake(ora / "bin/oracle", "")
+fake(ora / "bin/sqlplus", "cat >/dev/null; cat %s/row\n" % d_)
+fake(ora / "bin/tnsping", 'case "$1" in proddb) echo "(ADDRESS = (PROTOCOL = TCP)(HOST = prodhost.example.com)(PORT = 1521))"; echo "OK (0 msec)";; stb) echo "OK (1 msec)";; *) echo TNS-03505;; esac\n')
+
+
+def detected(row, pmon="ora_pmon_prod\n", sid=""):
+    (d_ / "row").write_text(row); (d_ / "pmon").write_text(pmon)
+    r = subprocess.run(["bash", "-c", detect.script(sid, str(root))], capture_output=True, text=True,
+                       env=dict(os.environ, PATH="%s:%s" % (d_ / "bin", os.environ["PATH"])))
+    return detect.parse(r.stdout), r.stdout + r.stderr
+
+
+(v, notes, sids, role, dests), out = detected("Q|stb|PHYSICAL STANDBY|proddb|proddb|0|DG_CONFIG=(A,B)\n")
+check("detect reads every field of a standby", set(v) == set(detect.KEYS), out)
+check("detect values", (v.get("hostname"), v.get("primary_hostname"), v.get("sid"), v.get("connect_id"), v.get("old_home"), v.get("new_home"), v.get("grid_home"))
+      == ("vm1", "prodhost", "prod", "stb", str(ora), str(ora19), str(grd)) and v.get("stage_dir") == str(d_ / "u02/stage"), out)
+(v, notes, sids, role, dests), out = detected("Q|stb|PRIMARY|||3|DG_CONFIG=(A,B)\n")
+check("detect on a primary", (v.get("primary_hostname"), role, dests) == ("vm1", "PRIMARY", 3), out)
+(v, notes, sids, role, dests), out = detected("Q|stb|PRIMARY|||0|NODG_CONFIG\n")
+check("detect does not invent the primary of a detached copy", "primary_hostname" not in v, out)
+(v, notes, sids, role, dests), out = detected("ORA-01507\n")
+check("detect leaves database settings empty when it cannot query", "db_unique_name" not in v and "old_home" in v, out)
+(v, notes, sids, role, dests), out = detected("", pmon="ora_pmon_a\nasm_pmon_+ASM\nora_pmon_b\n")
+check("detect asks which database", sids == ["a", "b"] and "sid" not in v, out)
+check("no server values are built in", all(not getattr(steps.Project(), k) for k in detect.KEYS + ("name",)))
+
+clock = next(s for s in steps.plan(project(address="x")) if s.id == "s05_clock")
 check("clock step without NTP only writes the hardware clock", clock.script.index("run hwclock --systohc") < clock.script.index("stop has"))
 
 # combo patch layout

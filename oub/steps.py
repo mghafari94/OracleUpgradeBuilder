@@ -25,21 +25,21 @@ FILES = (("db_zip", "19c database home (LINUX.X64_193000_db_home.zip)", True),
 
 @dataclass
 class Project:
-    name: str = "cdgraca"
+    name: str = ""
     address: str = ""
     ssh_port: int = 22
     auth: str = "password"
     key_file: str = ""
-    hostname: str = "cdgraca"                 # short host name the scripts insist on
-    primary_hostname: str = "cdgracv"         # the scripts refuse to run there
-    sid: str = "cdgraca"
-    db_unique_name: str = "cdgraca"           # also the broker database name
-    connect_id: str = "cdgraca"               # tnsnames alias used for DGMGRL with SYS
-    old_home: str = "/u02/app/oracle/product/12.2.0/dbhome_1"
-    new_home: str = "/u02/app/oracle/product/19.0.0/dbhome_1"
-    grid_home: str = "/u01/app/grid/product/19.3.0/grid"
-    stage_dir: str = "/u02/stage"
-    au_dir: str = "/u02/autoupgrade"
+    hostname: str = ""                 # short host name the scripts insist on; empty until read or typed
+    primary_hostname: str = ""         # the scripts refuse to run there
+    sid: str = ""
+    db_unique_name: str = ""           # also the broker database name
+    connect_id: str = ""               # tnsnames alias used for DGMGRL with SYS
+    old_home: str = ""
+    new_home: str = ""
+    grid_home: str = ""
+    stage_dir: str = ""
+    au_dir: str = ""
     ntp_server: str = ""
     stop_shipping: bool = True                # snapshot mode only
     standby_mode: str = "snapshot"            # snapshot (test, can return) | failover (independent copy, no return)
@@ -1295,7 +1295,7 @@ say "server date: $(date '+%F %T %Z')"; say "hardware clock: $(hwclock -r 2>/dev
 
     add("s03_manual", "Confirm backup, DR and Oracle Support answer", "Prepare",
         "Confirm all of these yourself:\n"
-        "1. The other standbys (cdgracn, cdgracb, cdgracd) are applying without errors.\n"
+        "1. The other standbys are applying without errors.\n"
         "2. No application or report reads from this standby.\n"
         "3. A recent, validated RMAN backup of the database exists.\n"
         "4. Oracle Support (SR) confirmed the way back: flashback of an upgraded snapshot standby to 12.2.\n"
