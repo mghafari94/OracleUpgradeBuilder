@@ -8,13 +8,36 @@ over SSH as root: a test on a standby, the primary itself, and the standbys that
 Take `OracleUpgradeBuilder_vX.Y.Z.exe` from the latest release. It is a single file: no Python, no library and no other file
 is needed on the PC. `SHA256SUMS_vX.Y.Z.txt` in the release holds its checksum.
 
-## Status: read first
+## Result: a 16 TB database upgraded from 12.2 to 19c (1 January 2027)
 
-The program has **not** been run against a real Oracle server or a real SSH connection.
-Checked on Linux: every generated script parses; the job runner, host and role guards, detection, snapshot
-conversion and upgrade steps ran against stub Oracle programs; the window was driven headlessly. Every release build
-runs a self check of the exe on Windows.
-The installer, opatchauto, chrony, DGMGRL, AutoUpgrade, DBUA and the return to 12.2 are **untested**.
+A copy of a production database was upgraded with this application from **12.2.0.1 to 19.33**.
+
+| Item | Value |
+|---|---|
+| Source | Physical standby, failed over to an independent database |
+| Layout | CDB with one PDB, single instance, Oracle Restart, ASM, Oracle Linux 8.10 |
+| Size | About 16 TB of tablespaces, about 15 TB used |
+| Path | Fail over, then AutoUpgrade |
+| Components | All VALID (RAC: OPTION OFF) in CDB$ROOT and the PDB |
+| SQL patches | SUCCESS in CDB$ROOT and the PDB |
+| Time zone file | Upgraded |
+| compatible | 19.0.0 |
+| Invalid objects | 248 on 12.2, 10 after the upgrade |
+
+Of the 10 invalid objects, 9 were already invalid on 12.2 (application code). The other one is a view in CDB$ROOT that
+cannot compile while `open_links=0`, which is set on the test copy.
+
+The run was not free of problems. Some failures were fixed by hand during the work and then added to the application,
+so the latest version has **not** been run from the first step to the last on a fresh copy.
+
+## Tested and not tested
+
+- **Run on a real server:** the fail over path with AutoUpgrade, the time zone, compatible, Multimedia cleanup and
+  validate steps.
+- **Not run on a real 12.2 primary with standbys:** the Primary and Standby after primary plans, including the way back.
+  Rehearse them on a copy before production.
+- **Not run on a real server:** the DBUA path, removal of the 12.2 home, and the new steps that put
+  `job_queue_processes` back.
 
 ## Build
 
@@ -51,16 +74,14 @@ Software unzipped in the 19c home but not installed is used as it is.
 - **Snapshot standby**: test the upgrade, then return the server to a 12.2 physical standby.
 - **Fail over**: the standby is removed from the broker configuration and activated as an independent database (if `remove database` fails, the redo destination and the `log_archive_config` entry are removed with `sqlplus` on the primary; an option stops the broker on the primary first), then
   upgraded. The primary stays in production. There is no return: the standby has to be built again. A restore point
-  before the failover is optional. This path has only been run against stub Oracle programs.
+  before the failover is optional.
 
 - **Primary**: go / no-go checks (recent RMAN backup, no gap on the standbys), stop redo shipping, guaranteed restore
   point, upgrade, finish, validate. Way back: flashback to the restore point and open on 12.2.
 - **Standby after primary**: connect to each standby, move it to the 19c home and let redo apply bring it to 19c.
   Then run "Start redo shipping again" with the primary.
 
-The primary plan has **never run against a real 12.2 primary with standbys**. Its restore point and flashback SQL ran on a
-single 21c database (same home); the Oracle Restart, ASM, Data Guard and standby parts ran against stubs or not at all.
-Rehearse it on a copy before production.
+The primary plan has **never run against a real 12.2 primary with standbys**. Rehearse it on a copy before production.
 
 ## Restore points
 
@@ -89,3 +110,13 @@ The time zone step upgrades CDB$ROOT and each PDB. The compatible step drops gua
 ## Invalid objects
 
 The list of invalid objects is saved while the database is on 12.2 (in the AutoUpgrade directory, `oub_<project>/`). Validate recompiles and shows only the new ones.
+
+## job_queue_processes
+
+The value is saved and set to 0 before the upgrade, so no database job starts. A later step puts it back; on the primary
+the way back does it too. On a test copy the step is optional: the copy holds the jobs of production.
+
+## Multimedia leftovers
+
+19c has no Oracle Multimedia. One step drops the ORD*/SI_* public synonyms left in a PDB or PDB$SEED without a target.
+It changes nothing where ORDSYS exists, and stops if an application object uses Multimedia.
