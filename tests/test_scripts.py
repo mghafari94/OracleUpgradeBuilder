@@ -432,7 +432,7 @@ check("check is clean afterwards", err == "", err + "\n".join(log[-20:]))
 
 # finish after the upgrade
 (tmp / "au/upgrade_mode").unlink(missing_ok=True)
-fin = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *dba_registry*) [ -f %s/upg ] && echo "UPGRADED 19.0.0.0.0" || echo "VALID 19.0.0.0.0" ;;\nesac\n' % (state, state)
+fin = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB1\\n" ;;\n *"select open_mode from v"*) echo "READ ONLY" ;;\n *dba_registry*) [ -f %s/upg ] && echo "UPGRADED 19.0.0.0.0" || echo "VALID 19.0.0.0.0" ;;\nesac\n' % (state, state)
 stub(new / "bin/sqlplus", fin)
 stub(new / "bin/srvctl", 'echo "$*" >> %s/fsrv\ncase "$1" in\n config) [ -f %s/moved ] && echo "Oracle home: %s" || { echo PRCD-1229; exit 1; } ;;\n upgrade) touch %s/moved ;;\nesac\n' % (state, state, new, state))
 sid = proj.sid
@@ -464,6 +464,18 @@ stub(new / "perl/bin/perl", "true\n")
 err = run(proj, "s12_finish")
 check("still not valid after utlrp stops", "still not VALID" in "\n".join(log), "\n".join(log[-10:]))
 (state / "upg").unlink()
+
+# PDB$SEED that cannot be opened read only until it was opened read write once
+sd = 'in=$(cat)\necho "$in" >> %s/sql.log\ncase "$in" in\n *"open read write"*) : > %s/rw ;;\n *"open read only"*) [ -f %s/rw ] && echo "READ ONLY" > %s/seed ;;\n *"close immediate"*) echo MOUNTED > %s/seed ;;\n *"select open_mode from v"*) cat %s/seed ;;\n *"from v\\$containers"*) printf "CDB\\$ROOT\\nPDB\\$SEED\\n" ;;\n *dba_registry*) echo "VALID 19.0.0.0.0" ;;\nesac\n' % ((state,) * 6)
+stub(new / "bin/sqlplus", sd)
+(state / "seed").write_text("MOUNTED"); os.chmod(state / "seed", 0o666)
+err = run(proj, "s12_finish")
+check("seed is opened read write once, then read only", err == "" and (state / "seed").read_text().strip() == "READ ONLY" and (state / "rw").exists(), err + "\n".join(log[-20:]))
+(state / "rw").unlink(); (state / "seed").write_text("MOUNTED")
+stub(new / "bin/sqlplus", sd.replace('*"open read write"*) : > %s/rw' % state, '*"open read write"*) :'))
+err = run(proj, "s12_finish")
+check("seed that does not open stops the step", "does not open" in "\n".join(log), "\n".join(log[-10:]))
+stub(new / "bin/sqlplus", fin)
 cur.write_text("compatible='12.2.0'\nmine=1\n")
 err = run(proj, "s12_finish")
 check("a second run keeps an edited pfile", err == "" and "mine=1" in cur.read_text(), err + cur.read_text())

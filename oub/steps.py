@@ -543,9 +543,21 @@ case "$(sqv 'select status from v$instance;')" in
 esac
 # dictionary views of a PDB can be read only when it is open; PDB$SEED belongs in READ ONLY
 printf 'alter pluggable database all open;\nexit\n' | plus || true
-if [ "$(sqv "select open_mode from v\$pdbs where name='PDB\$SEED';")" != "READ ONLY" ]; then
-  say "opening PDB\$SEED read only"
-  printf 'alter session set "_oracle_script"=true;\nalter pluggable database pdb$seed close immediate;\nalter pluggable database pdb$seed open read only;\nexit\n' | plus || true
+seed_mode() { sqv "select open_mode from v\$pdbs where name='PDB\$SEED';"; }
+seed() { printf 'alter session set "_oracle_script"=true;\nalter pluggable database pdb$seed %s;\nexit\n' "$1" | plus || true; }
+if [ "$(seed_mode)" != "READ ONLY" ]; then
+  say "PDB\$SEED is '$(seed_mode)': opening it read only"
+  seed "close immediate"; seed "open read only"
+  if [ "$(seed_mode)" != "READ ONLY" ]; then
+    # ORA-16000 here: the seed has to write something on its first open after the upgrade
+    say "it does not open read only yet: opening it read write once, then read only"
+    seed "open read write"; seed "close immediate"; seed "open read only"
+  fi
+  if [ "$(seed_mode)" != "READ ONLY" ]; then
+    sqv "select 'database open mode: '||open_mode from v\$database;"
+    die "PDB\$SEED does not open (see the errors above and the alert log). The parameter file, Oracle Restart and oratab were not changed."
+  fi
+  say "PASS  PDB\$SEED is open read only"
 fi
 list=$(containers) || list=""
 [ -n "$list" ] || die "cannot list the containers: is the database open?"
