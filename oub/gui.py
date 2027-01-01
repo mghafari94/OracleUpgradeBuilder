@@ -193,7 +193,7 @@ class MainWindow(QMainWindow):
         names = QVBoxLayout()
         title = QLabel("Oracle Upgrade Builder v%s" % __version__)
         title.setObjectName("title")
-        sub = QLabel("Upgrade 12.2 to 19c with Data Guard")
+        sub = QLabel("Oracle Database and Grid Infrastructure upgrades")
         sub.setObjectName("subtitle")
         names.addWidget(title)
         names.addWidget(sub)
