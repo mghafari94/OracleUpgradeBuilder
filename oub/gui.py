@@ -25,7 +25,7 @@ from .transport import Cancelled, SshTransport
 
 APP = "OracleUpgradeBuilder"
 APP_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / APP
-NAV = (("Home", "home"), ("1  Server", "server"), ("2  Files", "files"), ("3  Method", "database"),
+NAV = (("Welcome", "detect"), ("Home", "home"), ("1  Server", "server"), ("2  Files", "files"), ("3  Method", "database"),
        ("4  Upgrade", "build"), ("5  Server logs", "monitor"),
        ("6  Components", "check"))
 FIELDS = (("address", "Server address"), ("hostname", "Host name of this server"),
@@ -228,7 +228,7 @@ class MainWindow(QMainWindow):
         body.addWidget(rail)
 
         self.pages = QStackedWidget()
-        for page in (self._page_home(), self._page_server(), self._page_files(), self._page_method(), self._page_upgrade(),
+        for page in (self._page_welcome(), self._page_home(), self._page_server(), self._page_files(), self._page_method(), self._page_upgrade(),
                      self._page_logs(), self._page_components()):
             self.pages.addWidget(page)
         self.console = QPlainTextEdit()
@@ -275,16 +275,39 @@ class MainWindow(QMainWindow):
         v.addWidget(t)
         return w, v
 
+    def _page_welcome(self):
+        w, v = self._page("Welcome: what do you want to upgrade?")
+        grid = QGridLayout()
+        self.cards = {}
+        for n, (key, title, icon, text, colour, ready) in enumerate((
+                ("db19", "Database 12.2 to 19c", "database", "Standby test, primary and the standbys after it", "t1", True),
+                ("db26", "Database 19c to 26ai", "database", "Upgrade a 19c database to 26ai", "t2", False),
+                ("gi19", "Grid Infrastructure 12 to 19c", "server", "Upgrade Grid Infrastructure and ASM", "t3", False),
+                ("gi26", "Grid Infrastructure 19c to 26ai", "server", "Upgrade Grid Infrastructure and ASM", "t4", False))):
+            tile = Tile(title, text, icon, colour)
+            if ready:
+                tile.set_status("Start")
+                tile.clicked.connect(lambda _=False: self.go(1))
+            else:
+                tile.set_status("Coming later")
+                tile.setEnabled(False)
+                tile.setCursor(Qt.ForbiddenCursor)
+            self.cards[key] = tile
+            grid.addWidget(tile, n // 2, n % 2)
+        v.addLayout(grid)
+        v.addStretch()
+        return w
+
     def _page_home(self):
         w, v = self._page("Upgrade 12.2 to 19c, step by step")
         grid = QGridLayout()
         for n, (page, title, icon, text, colour) in enumerate((
-                (1, "Server", "server", "Server address, homes and names", "t1"),
-                (2, "Files", "files", "19c home, OPatch, RUs, autoupgrade.jar", "t2"),
-                (3, "Method", "database", "Snapshot or fail over, AutoUpgrade or DBUA", "t4"),
-                (4, "Upgrade", "build", "Run the steps and follow their logs", "t3"),
-                (5, "Server logs", "monitor", "Alert, broker, AutoUpgrade, DBUA, opatch", "t6"),
-                (6, "Components", "check", "Find database components, remove unused ones", "t5"))):
+                (2, "Server", "server", "Server address, homes and names", "t1"),
+                (3, "Files", "files", "19c home, OPatch, RUs, autoupgrade.jar", "t2"),
+                (4, "Method", "database", "Snapshot or fail over, AutoUpgrade or DBUA", "t4"),
+                (5, "Upgrade", "build", "Run the steps and follow their logs", "t3"),
+                (6, "Server logs", "monitor", "Alert, broker, AutoUpgrade, DBUA, opatch", "t6"),
+                (7, "Components", "check", "Find database components, remove unused ones", "t5"))):
             tile = Tile(title, text, icon, colour)
             tile.clicked.connect(lambda _=False, p=page: self.go(p))
             grid.addWidget(tile, n // 3, n % 3)
@@ -823,7 +846,7 @@ class MainWindow(QMainWindow):
 
         def ok(text):
             self.viewer.setPlainText(text or "(no log on the server for this step yet)")
-            self.go(5)
+            self.go(6)
         self._start("Step log", lambda log: self._runner(log).server_log(s.id), ok)
 
     def stop(self):

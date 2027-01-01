@@ -1,3 +1,4 @@
-# 3.12.1
+# 3.13.0
 
-Same steps as 3.12.0 (time zone file and compatible=19). The program's self check is fixed, and the build now stops when it fails.
+New **Welcome** page in front of Home: choose the upgrade. Database 12.2 to 19c opens the present pages. Database 19c
+to 26ai and the two Grid Infrastructure upgrades are shown but not available yet.

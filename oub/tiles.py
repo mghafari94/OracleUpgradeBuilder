@@ -64,7 +64,7 @@ class Tile(QPushButton):
         self.mode = mode
         c = COLORS[mode]
         tone = c[self.colour]
-        faded = self.isCheckable() and not self.isChecked()       # the home tiles are never faded
+        faded = not self.isEnabled() or (self.isCheckable() and not self.isChecked())   # not chosen or not available
         fill = blend(tone, c["card"], 0.12) if faded else tone
         edge = blend(tone, c["card"], 0.35) if faded else "rgba(255,255,255,0.12)"
         self.setStyleSheet("QPushButton#tile { min-height: %dpx; min-width: %dpx; padding: 0; }"
@@ -74,6 +74,7 @@ class Tile(QPushButton):
                            % (self.height_px, self.width_px, fill, edge, tone, c["text"]))
         for label in (self.head, self.sub):
             label.setStyleSheet("color: %s;" % c["muted"] if faded else "")
+        self.badge.setStyleSheet("color: %s; border: 1px solid %s;" % (c["muted"], c["muted"]) if faded else "")
 
 
 class ChoiceTile(QPushButton):
