@@ -14,9 +14,9 @@ from PySide6.QtGui import QBrush, QColor, QFont, QSyntaxHighlighter, QTextCharFo
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
-                               QSplitter, QStackedWidget, QVBoxLayout, QWidget)
+                               QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import __version__, icons, steps as plan_mod
+from . import __version__, components as comp_mod, icons, steps as plan_mod
 from .hosts import HostCfg
 from .runner import Runner
 from .theme import COLORS, ThemeController
@@ -26,7 +26,8 @@ from .transport import Cancelled, SshTransport
 APP = "OracleUpgradeBuilder"
 APP_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / APP
 NAV = (("Home", "home"), ("1  Server", "server"), ("2  Files", "files"), ("3  Method", "database"),
-       ("4  Upgrade", "build"), ("5  Server logs", "monitor"))
+       ("4  Upgrade", "build"), ("5  Server logs", "monitor"),
+       ("6  Components", "check"))
 FIELDS = (("address", "Server address (standby)"), ("hostname", "Standby host name"),
           ("primary_hostname", "Primary host name (refused)"), ("sid", "ORACLE_SID"),
           ("db_unique_name", "DB unique name"), ("connect_id", "TNS alias for DGMGRL"), ("ntp_server", "NTP server"),
@@ -189,7 +190,7 @@ class MainWindow(QMainWindow):
 
         self.pages = QStackedWidget()
         for page in (self._page_home(), self._page_server(), self._page_files(), self._page_method(), self._page_upgrade(),
-                     self._page_logs()):
+                     self._page_logs(), self._page_components()):
             self.pages.addWidget(page)
         self.console = QPlainTextEdit()
         self.console.setObjectName("log")
@@ -243,7 +244,8 @@ class MainWindow(QMainWindow):
                 (2, "Files", "files", "19c home, OPatch, RUs, autoupgrade.jar", "t2"),
                 (3, "Method", "database", "Snapshot or fail over, AutoUpgrade or DBUA", "t4"),
                 (4, "Upgrade", "build", "Run the steps and follow their logs", "t3"),
-                (5, "Server logs", "monitor", "Alert, broker, AutoUpgrade, DBUA, opatch", "t6"))):
+                (5, "Server logs", "monitor", "Alert, broker, AutoUpgrade, DBUA, opatch", "t6"),
+                (6, "Components", "check", "Find database components, remove unused ones", "t5"))):
             tile = Tile(title, text, icon, colour)
             tile.clicked.connect(lambda _=False, p=page: self.go(p))
             grid.addWidget(tile, n // 3, n % 3)
@@ -255,6 +257,80 @@ class MainWindow(QMainWindow):
         v.addWidget(warn)
         v.addStretch()
         return w
+
+    def _page_components(self):
+        w, v = self._page("Database components")
+        hint = QLabel("Detect reads the components of every container and changes nothing. Only components that Oracle "
+                      "can remove safely, and that no user object uses, can be ticked. Best done before the upgrade, "
+                      "on the copy that is upgraded. Removal cannot be undone: have a backup or restore point.")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        self.comp_table = QTableWidget(0, 5)
+        self.comp_table.setHorizontalHeaderLabels(["Component", "ID", "Status", "Used by users", "Can it be removed?"])
+        self.comp_table.horizontalHeader().setStretchLastSection(True)
+        self.comp_table.verticalHeader().setVisible(False)
+        self.comp_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.comp_table.setWordWrap(True)
+        v.addWidget(self.comp_table, 1)
+        row = QHBoxLayout()
+        row.addWidget(button("Detect components", self.detect_components, True))
+        row.addWidget(button("Remove ticked...", self.remove_components))
+        row.addStretch()
+        v.addLayout(row)
+        return w
+
+    def show_components(self, rows):
+        self.comp_table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            note = "Yes. " + r["note"] if r["removable"] else r["note"]
+            cells = (r["name"], r["id"], ", ".join(r["status"]), "; ".join(r["used"]) or "-", note)
+            for j, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if j == 0 and r["removable"]:
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Unchecked)
+                self.comp_table.setItem(i, j, item)
+        self.comp_table.resizeColumnsToContents()
+        self.comp_table.resizeRowsToContents()
+
+    def ticked_components(self):
+        items = [(self.comp_table.item(i, 0), self.comp_table.item(i, 1)) for i in range(self.comp_table.rowCount())]
+        return [ident.text() for first, ident in items
+                if first.flags() & Qt.ItemIsUserCheckable and first.checkState() == Qt.Checked]
+
+    def detect_components(self):
+        if not self.apply():
+            return
+        script, found = comp_mod.detect_script(self.project), []
+
+        def work(log):
+            runner = self._runner(log)
+            runner.run("c00_components", script)
+            found.extend(comp_mod.parse(runner.server_log("c00_components")))
+        self._start("Detect components", work, lambda _r: self.show_components(found))
+
+    def remove_components(self):
+        ids = self.ticked_components()
+        if not ids:
+            QMessageBox.information(self, "Components", "Press Detect components, then tick what to remove.")
+            return
+        if not self.apply():
+            return
+        text, ok = QInputDialog.getText(
+            self, "Remove components", "Remove %s from every container of this database.\n\nThis cannot be undone. "
+            "You must have a backup or a restore point. An application that builds Oracle Text or Workspace Manager "
+            "calls at run time is not detected: ask the application owners first.\n\nType the host name (%s) to "
+            "run it:" % (", ".join(ids), self.project.hostname))
+        if not ok or text.strip() != self.project.hostname:
+            return
+        script = comp_mod.remove_script(self.project, ids)
+
+        def done(_r):
+            self.show_components([])
+            QMessageBox.information(self, "Components", "Removed. Press Detect components to check. If AutoUpgrade "
+                                    "analyze was already run, run it again.")
+        self._start("Remove components", lambda log: self._runner(log).run("c01_remove", script), done)
 
     def _page_server(self):
         w, v = self._page("Server")

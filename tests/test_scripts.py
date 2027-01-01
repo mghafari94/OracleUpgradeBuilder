@@ -534,5 +534,24 @@ check("finish refused while the upgrade is unfinished", "not finished" in "\n".j
 tab.write_text(tab_before) if tab_before is not None else tab.unlink()
 
 shutil.rmtree(tmp)
+# components page: what may be removed
+from oub import components as comp
+rows = {r["id"]: r for r in comp.parse("\n".join((
+    "OUBCOMP|CDB$ROOT|XDB|VALID|19.0.0.0.0|0", "OUBCOMP|CDB$ROOT|OWM|VALID|19.0.0.0.0|0",
+    "OUBCOMP|PDB1|OWM|VALID|19.0.0.0.0|3", "OUBCOMP|CDB$ROOT|CONTEXT|VALID|19.0.0.0.0|0",
+    "OUBCOMP|PDB1|CATPROC|VALID|19.0.0.0.0|0")))}
+check("XDB and CATPROC are never removable", not rows["XDB"]["removable"] and not rows["CATPROC"]["removable"])
+check("a used component is not removable", not rows["OWM"]["removable"] and rows["OWM"]["used"] == ["PDB1: 3"])
+check("an unused Oracle Text is removable", rows["CONTEXT"]["removable"])
+for bad in (["XDB"], ["OWM", "JAVAVM"], []):
+    try:
+        comp.remove_script(proj, bad); ok = False
+    except ValueError:
+        ok = True
+    check("no removal script for %s" % bad, ok)
+for name, text in (("detect", comp.detect_script(proj)), ("remove", comp.remove_script(proj, ["CONTEXT", "OWM"]))):
+    r = subprocess.run(["bash", "-n"], input=text, capture_output=True, text=True)
+    check("%s script has valid syntax" % name, r.returncode == 0, r.stderr)
+
 print("%d of %d passed" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

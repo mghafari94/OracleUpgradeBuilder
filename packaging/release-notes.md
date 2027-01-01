@@ -1,6 +1,7 @@
 Download the `.exe` file and run it. One file, nothing else to install.
 
-- Fix: upgrading a PDB that was left on 12.2 stopped with "[CDB$ROOT] is INVALID" although every component of the root was valid. Old error rows of an earlier run are now saved to a file and cleared with catctl.pl -F before the PDB is upgraded.
-- No other step changed. Steps already done stay done.
-
-Tested on a real Oracle 21c XE lab with a PDB$SEED marked as outdated: the refusal was reproduced and the Finish script ran to the end. It has not been tested on a 12.2 to 19c upgrade.
+- New page "Components": detects the components of every container and shows which may be removed and why not.
+- Workspace Manager (OWM) and Oracle Text (CONTEXT) can be removed when no user object uses them. XDB is mandatory and cannot be removed.
+- Removal cannot be undone: have a backup or restore point. Best done before the upgrade, on the copy that is upgraded.
+- Detection and removal were tested on an Oracle 21c XE lab, not on 12.2 or 19c.
+- Includes the 3.8.4 fix of the Finish step (PDB upgrade refused with "[CDB$ROOT] is INVALID").

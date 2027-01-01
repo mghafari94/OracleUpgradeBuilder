@@ -67,3 +67,6 @@ and cannot be switched off. The DBUA path has not been run against a real DBUA.
   ship to a 19c standby. Keep the archived logs on the primary, or the standby needs an incremental roll forward.
 - `oracle-database-preinstall-19c` is not installed automatically.
 
+## Components page
+
+Detects the database components in every container. Only Workspace Manager and Oracle Text can be removed, and only when no user object uses them. XDB is mandatory since 12c. Removal cannot be undone.
