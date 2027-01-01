@@ -474,7 +474,9 @@ case "$in" in
  *"close immediate"*) echo MOUNTED > $d/seed ;;
  *"select open_mode from v"*) cat $d/seed ;;
  *'from v$containers'*) printf 'CDB$ROOT\\nPDB$SEED\\n' ;;
- *listagg*) ;;
+ *listagg*) [ -f $d/badcomp ] && echo "XDB INVALID" ;;
+ *'count(*) from sys.registry$error'*) cat $d/nerr ;;
+ *upg_summary*) echo 0 ;;
  *'container=PDB$SEED'*dba_registry*) [ -f $d/old ] && echo 'ORA-04063: view "SYS.DBA_REGISTRY" has errors' || echo "VALID 19.0.0.0.0" ;;
  *dba_registry*) echo "VALID 19.0.0.0.0" ;;
 esac
@@ -482,6 +484,7 @@ esac
 stub(new / "bin/sqlplus", sd)
 stub(new / "bin/dbupgrade", 'echo "$*" >> %s/dbup.log; rm -f %s/old\n' % (state, state))
 (state / "seed").write_text("MOUNTED"); (state / "old").write_text(""); os.chmod(state / "seed", 0o666)
+(state / "nerr").write_text("0"); os.chmod(state / "nerr", 0o666)
 subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
 err = run(proj, "s12_finish")
 sent = (state / "dbup.log").read_text() if (state / "dbup.log").exists() else ""
@@ -495,6 +498,31 @@ check("a PDB still on 12.2 after dbupgrade stops the step", "still not upgraded"
 (state / "dbup.log").unlink()
 err = run(proj, "s12_finish")
 check("nothing is upgraded when every container is on 19", err == "" and not (state / "dbup.log").exists(), err + "\n".join(log[-10:]))
+
+# old errors of CDB$ROOT are cleared before a PDB is upgraded
+def root_case(nerr, perl, badcomp=False):
+    (state / "old").write_text(""); (state / "seed").write_text("MOUNTED"); (state / "nerr").write_text(nerr)
+    for f in ("dbup.log", "perl.log", "badcomp"):
+        (state / f).unlink(missing_ok=True)
+    if badcomp:
+        (state / "badcomp").write_text("")
+    stub(new / "perl/bin/perl", perl)
+    stub(new / "bin/dbupgrade", 'echo "$*" >> %s/dbup.log; rm -f %s/old\n' % (state, state))
+    subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
+    return run(proj, "s12_finish")
+
+
+clearing = 'echo "$*" >> %s/perl.log; case "$*" in *" -F "*) echo 0 > %s/nerr ;; esac\n' % (state, state)
+err = root_case("20", clearing)
+ran = (state / "perl.log").read_text() if (state / "perl.log").exists() else ""
+check("old root errors are saved and cleared, then the PDB is upgraded", err == "" and "catctl.pl -F -c CDB$ROOT" in ran and (state / "dbup.log").exists(), err + ran + "\n".join(log[-20:]))
+err = root_case("20", "true\n")
+check("errors that stay stop before dbupgrade", "still has 20 error" in "\n".join(log) and not (state / "dbup.log").exists(), "\n".join(log[-12:]))
+err = root_case("20", clearing, badcomp=True)
+check("an invalid root component stops: nothing cleared", "not valid" in "\n".join(log) and not (state / "perl.log").exists(), "\n".join(log[-12:]))
+err = root_case("0", clearing)
+check("no cleanup when the root has no errors", err == "" and " -F " not in ((state / "perl.log").read_text() if (state / "perl.log").exists() else ""), err)
+(state / "badcomp").unlink(missing_ok=True); (state / "old").unlink(missing_ok=True); (state / "seed").write_text("READ ONLY")
 stub(new / "bin/sqlplus", fin)
 cur.write_text("compatible='12.2.0'\nmine=1\n")
 err = run(proj, "s12_finish")

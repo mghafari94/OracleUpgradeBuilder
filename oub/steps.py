@@ -574,6 +574,32 @@ state
 [ -z "$wrong" ] || die "not upgraded, or cannot be read:$wrong (see the lines above). The parameter file, Oracle Restart and oratab were not changed."
 if [ -n "$todo" ]; then
   pgrep -af '[c]atctl\.pl' && die "catctl is already running: nothing was changed"
+  # catctl upgrades a PDB only when the root has no rows in registry$error and its own upgrade is recorded as ended
+  bad=$(inc 'CDB$ROOT' "select listagg(comp_id||' '||status,', ') within group (order by comp_id) from dba_registry where status not in ('VALID','OPTION OFF','UPGRADED');")
+  [ -z "$bad" ] || die "CDB\$ROOT has components that are not valid: $bad. Nothing was upgraded."
+  root_left() {
+    nerr=$(sqv "select count(*) from sys.registry\$error;"); nopen=$(sqv "select count(*) from sys.registry\$upg_summary where con_id=-1 and starttime=endtime;")
+    case "$nerr$nopen" in *[!0-9]*|"") die "cannot read the upgrade state of CDB\$ROOT: $nerr $nopen" ;; esac
+  }
+  root_left
+  if [ "$nerr" != 0 ] || [ "$nopen" != 0 ]; then
+    flog="$AU_DIR/logs/$SID/finish_upgrade/root_cleanup_$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$flog"
+    say "CDB\$ROOT is valid but keeps $nerr error row(s) of an earlier run; saving them to $flog/registry_error.txt"
+    sq > "$flog/registry_error.txt" <<'SQL' || die "cannot save registry$error; nothing was changed"
+set long 100000 longchunksize 200 lines 250
+select to_char(timestamp,'YYYY-MM-DD HH24:MI:SS') t, identifier, script, message from sys.registry$error order by timestamp;
+SQL
+    sq <<'SQL' || true
+col identifier for a20
+select identifier, count(*), to_char(min(timestamp),'MM-DD HH24:MI') first_seen, to_char(max(timestamp),'MM-DD HH24:MI') last_seen from sys.registry$error group by identifier;
+SQL
+    (cd "$ORACLE_HOME/rdbms/admin" && "$ORACLE_HOME/perl/bin/perl" catctl.pl -F -c 'CDB$ROOT' -l "$flog" catupgrd.sql) \
+      || die "catctl -F failed: read the logs in $flog"
+    root_left
+    [ "$nerr" = 0 ] && [ "$nopen" = 0 ] || die "CDB\$ROOT still has $nerr error row(s) and $nopen unfinished upgrade record(s): read the logs in $flog"
+    say "PASS  the old errors of CDB\$ROOT are cleared"
+  fi
   for c in $todo; do
     log="$AU_DIR/logs/$SID/finish_upgrade/$(printf '%s' "$c" | tr -c 'A-Za-z0-9_' '_')_$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$log"
