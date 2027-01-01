@@ -527,6 +527,57 @@ done
 
 
 # after the upgrade: what upgrade mode leaves out. Runs as the Oracle owner, with the 19c home.
+# Runs as root before the finish script, which then restarts the database through Oracle Restart.
+_RESTART_AS_ROOT = r"""
+asu() { local u=$1; shift; runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" ORACLE_HOME="$NEW_HOME" ORACLE_SID="$SID" "$@" </dev/null 2>&1; }
+srv() { local u=$1; shift; asu "$u" "$NEW_HOME/bin/srvctl" "$@"; }
+conf() { srv "$ORA_USER" config database -db "$DB_UNIQUE_NAME" || true; }   # srvctl fails with PRCD-1229, the text is what counts
+moved() { conf | grep -F "Oracle home: $NEW_HOME" >/dev/null; }
+known() { conf | grep -E 'PRCD-1229|Oracle home:' >/dev/null; }
+left=""
+if [ -f "$AU_DIR/upgrade_mode" ] || [ ! -x "$NEW_HOME/bin/srvctl" ] || ! known; then :   # the finish script reports these
+elif ! moved; then
+  say "===== Oracle Restart registration ====="
+  say "srvctl upgrade database as $ORA_USER"
+  srv "$ORA_USER" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
+  if ! moved; then
+    say "trying with root"
+    res="ora.$(printf '%s' "$DB_UNIQUE_NAME" | tr 'A-Z' 'a-z').db"
+    crs="$GRID_HOME/bin/crsctl"
+    info=$("$crs" stat res "$res" -p 2>&1) || true
+    printf '%s\n' "$info" | grep -E '^(NAME|ACL|ORACLE_HOME|TYPE_VERSION|SPFILE|PWFILE|START_OPTIONS)=' || printf '%s\n' "$info"
+    acl=$(printf '%s\n' "$info" | grep -m1 '^ACL=' || true); acl=${acl#ACL=}
+    owner=$(printf '%s' "$acl" | sed -n 's/^owner:\([^:]*\):.*/\1/p')
+    say "resource $res is owned by '${owner:-unknown}', database software by '$ORA_USER', Grid by '$GRID_USER'"
+    tried=" $ORA_USER "
+    for u in "$owner" "$GRID_USER"; do
+      case "$tried" in *" $u "*) continue ;; esac
+      [ -n "$u" ] && [ "$u" != root ] || continue
+      tried="$tried$u "
+      say "srvctl upgrade database as $u"
+      srv "$u" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
+      moved && break
+    done
+    if ! moved; then
+      before=$(printf '%s' "$acl" | tr ',' '\n' | grep -m1 "^user:$ORA_USER:" || true)
+      say "giving $ORA_USER rights on $res for this one change (ACL before: $acl)"
+      unsup=""
+      if ! "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx"; then
+        say "WARN  crsctl refused: repeating with -unsupported"
+        unsup=-unsupported
+        "$crs" setperm resource "$res" -u "user:$ORA_USER:rwx" $unsup || say "WARN  the rights cannot be changed"
+      fi
+      srv "$ORA_USER" upgrade database -db "$DB_UNIQUE_NAME" -o "$NEW_HOME" || true
+      if [ -n "$before" ]; then "$crs" setperm resource "$res" -u "$before" $unsup || say "WARN  cannot restore the entry $before"
+      else "$crs" setperm resource "$res" -x "user:$ORA_USER:rwx" $unsup || say "WARN  cannot remove the added entry user:$ORA_USER:rwx"; fi
+      "$crs" stat res "$res" -p 2>/dev/null | grep '^ACL=' || true
+    fi
+  fi
+  if moved; then say "PASS  registration moved to the 19c home"; else left=1; say "WARN  the registration is still on the 12.2 home: the rest of the step is done first"; fi
+fi
+"""
+
+
 _FINISH = _PER_CONTAINER + r"""
 [ ! -f "$AU_DIR/upgrade_mode" ] || die "the upgrade run is not finished: run the upgrade step first"
 running() { pgrep -f "^ora_pmon_${SID}\$" >/dev/null; }
@@ -663,8 +714,7 @@ done
 say "===== Oracle Restart ====="
 out=$("$ORACLE_HOME/bin/srvctl" config database -db "$DBU" 2>&1) || true
 case "$out" in
-  *PRCD-1229*) "$ORACLE_HOME/bin/srvctl" upgrade database -db "$DBU" -o "$ORACLE_HOME" || die "srvctl upgrade database failed"
-    say "PASS  registration moved to the 19c home"; changed=1 ;;
+  *PRCD-1229*) say "WARN  Oracle Restart still has the 12.2 home" ;;
   *"Oracle home: $ORACLE_HOME"*) say "PASS  already registered with the 19c home" ;;
   *) printf '%s\n' "$out"; say "WARN  Oracle Restart does not show this database with the 19c home: it may not start after a reboot" ;;
 esac
@@ -800,7 +850,7 @@ fi
         au_pre + r"""
 [ -z "$PMON" ] || [ "$CUR_HOME" = "$NEW_HOME" ] || die "the instance runs from $CUR_HOME: the upgrade is not done"
 CUR_HOME=$NEW_HOME
-""" + _ora(_FINISH) + r"""
+""" + _RESTART_AS_ROOT + _ora(_FINISH) + r"""
 if grep -q "^$SID:$NEW_HOME:" /etc/oratab; then say "PASS  /etc/oratab already has the 19c home"
 else
   cp -p /etc/oratab /etc/oratab.before_oub || die "cannot save /etc/oratab"
@@ -809,7 +859,9 @@ else
   say "PASS  /etc/oratab changed (old copy: /etc/oratab.before_oub)"
 fi
 grep "^$SID:" /etc/oratab
-""", confirm="A PDB left on 12.2 is upgraded; the parameter file, Oracle Restart and oratab are changed and the database is restarted.")
+[ -z "$left" ] || die "the database is upgraded and open, only the Oracle Restart registration is still on the 12.2 home. Send this log."
+""", confirm="A PDB left on 12.2 is upgraded; the parameter file, Oracle Restart and oratab are changed and the database is restarted. "
+                "If the oracle user may not change the Oracle Restart registration, root does it and may change the rights on that one resource for the moment.")
 
 
 def _dbua_steps(p: Project, add) -> None:

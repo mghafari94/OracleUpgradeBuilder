@@ -452,6 +452,33 @@ check("registration moved and database started", "upgrade database" in srv and "
 check("oratab points to 19c", tab.read_text().startswith("%s:%s:N" % (sid, new)), tab.read_text())
 check("tnsnames copied", (new / "network/admin/tnsnames.ora").exists())
 
+
+# Oracle Restart: the oracle user is not allowed to change the registration
+def restart_case(owner_may, setperm_helps):
+    for f in ("moved", "acl", "fsrv", "crs.log"):
+        (state / f).unlink(missing_ok=True)
+    allow = '[ "$(id -un)" = %s ]' % user if setperm_helps else "false"
+    stub(new / "bin/srvctl", 'd=%s\necho "$(id -un) $*" >> $d/fsrv\ncase "$1" in\n config) [ -f $d/moved ] && echo "Oracle home: %s" || { echo PRCD-1229; exit 1; } ;;\n upgrade) if { [ -f $d/acl ] && %s; } || %s; then touch $d/moved; else echo "CRS-0245: no privilege"; exit 1; fi ;;\nesac\n' % (state, new, allow, owner_may))
+    stub(grid / "bin/crsctl", 'd=%s\necho "$*" >> $d/crs.log\ncase "$*" in\n "stat res"*) echo "ACL=owner:nobody:rwx,pgrp:oinstall:r--,other::r--" ;;\n *" -u user:"*) : > $d/acl ;;\n *" -x user:"*) rm -f $d/acl ;;\nesac\n' % state)
+    subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
+    return run(proj, "s12_finish")
+
+
+def read(name):
+    return (state / name).read_text() if (state / name).exists() else ""
+
+
+err = restart_case('[ "$(id -un)" = nobody ]', False)
+check("the owner of the resource moves the registration", err == "" and (state / "moved").exists() and "setperm" not in read("crs.log"), err + read("fsrv") + "\n".join(log[-15:]))
+err = restart_case("false", True)
+check("rights are given for the change and taken away again", err == "" and (state / "moved").exists() and "-x user:" in read("crs.log") and not (state / "acl").exists(), err + read("crs.log") + "\n".join(log[-15:]))
+check("database started through Oracle Restart afterwards", "start database" in read("fsrv"), read("fsrv"))
+err = restart_case("false", False)
+check("when nothing helps the step says what is left", "only the Oracle Restart registration" in "\n".join(log) and "oratab" in "\n".join(log) and not (state / "acl").exists(), "\n".join(log[-10:]))
+(state / "moved").write_text("")
+stub(new / "bin/srvctl", 'echo "Oracle home: %s"\n' % new)
+subprocess.run(["chown", "-R", user, str(new), str(state)], check=True)
+
 # upgraded but not validated yet: utlrp runs, then the step goes on
 (state / "upg").write_text(""); os.chmod(state / "upg", 0o666)
 (new / "rdbms/admin").mkdir(parents=True, exist_ok=True); (new / "perl/bin").mkdir(parents=True, exist_ok=True)
